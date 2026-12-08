@@ -110,8 +110,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
             return;
         }
 
-        int port =
-            _options.PortOverride
+        int port = _options.PortOverride
             ?? await DiscoverPortAsync(cancellationToken).ConfigureAwait(false);
         Uri uri = new($"ws://127.0.0.1:{port}");
 
