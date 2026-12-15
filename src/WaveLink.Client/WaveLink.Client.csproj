@@ -7,7 +7,7 @@
 	       repository URL, branch and commit into the nuspec. Source Link itself ships in the
 	       SDK. Deterministic is already the SDK default. -->
     <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
-    <LangVersion>preview</LangVersion>
+    <LangVersion>15.0</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>true</IsPackable>

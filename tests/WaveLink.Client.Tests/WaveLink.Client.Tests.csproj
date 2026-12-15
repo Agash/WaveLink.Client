@@ -3,7 +3,7 @@
     <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <!-- The frameworks run at the same time, so each writes its coverage report to its own directory. -->
     <TestingPlatformCommandLineArguments>--results-directory $(MSBuildProjectDirectory)/TestResults/$(TargetFramework)</TestingPlatformCommandLineArguments>
-    <LangVersion>preview</LangVersion>
+    <LangVersion>15.0</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
