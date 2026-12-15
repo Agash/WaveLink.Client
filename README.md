@@ -2,7 +2,7 @@
 
 Modern .NET client for the local WebSocket JSON-RPC API exposed by Elgato Wave Link 3.x.
 
-- Target: **.NET 10.0**, **C# 14**
+- Target: **.NET 11**, **C# 15**; also builds for .NET 10
 - Serializer: **System.Text.Json Source Generation** (100% Native AOT & Trimming compatible)
 - Extracted features: Supports hardware `DspEffects`, `IsGainLockOn`, and advanced `Channel` metadata.
 
