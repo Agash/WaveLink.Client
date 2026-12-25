@@ -27,6 +27,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
 
     private Task? _recvLoop;
     private int _nextId;
+    private volatile bool _closed;
 
     // Cached state (optional but handy for consumers)
     /// <summary>Information about the connected Wave Link application or <c>null</c> if not connected.</summary>
@@ -731,31 +732,32 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
             throw new WaveLinkException("Failed to register pending RPC.");
         }
 
-        JsonElement? paramsEl = null;
-        if (paramsObject is not null && paramsTypeInfo is not null)
-        {
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(paramsObject, paramsTypeInfo);
-            using JsonDocument doc = JsonDocument.Parse(bytes);
-            paramsEl = doc.RootElement.Clone();
-        }
-
-        JsonRpcRequest req = new()
-        {
-            Id = id,
-            Method = method,
-            Params = paramsEl,
-        };
-        string payload = JsonSerializer.Serialize(req, WaveLinkJsonContext.Default.JsonRpcRequest);
-
-        await SendTextAsync(payload, ct).ConfigureAwait(false);
-
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(
-            ct
-        );
-        timeoutCts.CancelAfter(_options.RequestTimeout);
-
         try
         {
+            // The receive loop fails the calls it finds when it ends; one added after that would wait for its timeout.
+            if (_closed)
+            {
+                throw ConnectionClosed();
+            }
+
+            JsonRpcRequest req = new()
+            {
+                Id = id,
+                Method = method,
+                Params =
+                    paramsObject is not null && paramsTypeInfo is not null
+                        ? JsonSerializer.SerializeToElement(paramsObject, paramsTypeInfo)
+                        : null,
+            };
+            await SendTextAsync(
+                    JsonSerializer.Serialize(req, WaveLinkJsonContext.Default.JsonRpcRequest),
+                    ct
+                )
+                .ConfigureAwait(false);
+
+            using CancellationTokenSource timeoutCts =
+                CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(_options.RequestTimeout);
             await using CancellationTokenRegistration _ = timeoutCts.Token.Register(() =>
                 tcs.TrySetCanceled(timeoutCts.Token)
             );
@@ -772,6 +774,18 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         finally
         {
             _ = _pending.TryRemove(id, out _);
+        }
+    }
+
+    private static WaveLinkException ConnectionClosed() =>
+        new("The connection to Wave Link closed before it answered.");
+
+    private void FailPending()
+    {
+        _closed = true;
+        foreach (TaskCompletionSource<JsonRpcResponse> waiting in _pending.Values)
+        {
+            _ = waiting.TrySetException(ConnectionClosed());
         }
     }
 
@@ -826,6 +840,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+            FailPending();
             Disconnected?.Invoke(this, EventArgs.Empty);
         }
     }

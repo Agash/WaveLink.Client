@@ -80,6 +80,15 @@ internal sealed class FakeWaveLinkServer : IAsyncDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>Closes the connection, as quitting Wave Link does.</summary>
+    public async Task CloseAsync()
+    {
+        await ClientConnected.ConfigureAwait(false);
+        await _socket!
+            .CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", _cts.Token)
+            .ConfigureAwait(false);
+    }
+
     private static int GetFreePort()
     {
         using System.Net.Sockets.TcpListener probe = new(IPAddress.Loopback, 0);

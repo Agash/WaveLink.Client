@@ -209,6 +209,40 @@ public sealed class WaveLinkClientTests
     }
 
     [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task CallAsync_WhenWaveLinkCloses_FailsAtOnce()
+    {
+        TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using FakeWaveLinkServer server = FakeWaveLinkServer.Start(request =>
+        {
+            if (MethodOf(request) == "getApplicationInfo")
+            {
+                return FakeWaveLinkServer.ApplicationInfoReply(IdOf(request));
+            }
+
+            _ = asked.TrySetResult();
+            return null;
+        });
+        await using WaveLinkClient client = new(
+            new WaveLinkClientOptions
+            {
+                PortOverride = server.Port,
+                RequestTimeout = TimeSpan.FromMinutes(5),
+            }
+        );
+        await client.ConnectAsync(TestContext.CancellationTokenSource.Token);
+
+        Task<ChannelsResult> call = client.GetChannelsAsync(
+            TestContext.CancellationTokenSource.Token
+        );
+        await asked.Task;
+        await server.CloseAsync();
+
+        WaveLinkException ex = await Assert.ThrowsExactlyAsync<WaveLinkException>(() => call);
+        Assert.IsTrue(ex.Message.Contains("closed", StringComparison.Ordinal), ex.Message);
+    }
+
+    [TestMethod]
     public async Task CallAsync_BeforeConnect_Fails()
     {
         await using WaveLinkClient client = new(new WaveLinkClientOptions { PortOverride = 1 });
