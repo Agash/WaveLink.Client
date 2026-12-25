@@ -243,6 +243,30 @@ public sealed class WaveLinkClientTests
     }
 
     [TestMethod]
+    [Timeout(15_000, CooperativeCancellation = true)]
+    public async Task GetChannelsAsync_SameAnswerAgain_RaisesNoChange()
+    {
+        string name = "Music";
+        await using FakeWaveLinkServer server = FakeWaveLinkServer.Start(request =>
+            MethodOf(request) == "getApplicationInfo"
+                ? FakeWaveLinkServer.ApplicationInfoReply(IdOf(request))
+                : $$$"""{"jsonrpc":"2.0","id":{{{IdOf(request)}}},"result":{"channels":[{"id":"c1","name":"{{{name}}}"}]}}"""
+        );
+        await using WaveLinkClient client = new(OptionsFor(server));
+        await client.ConnectAsync(TestContext.CancellationTokenSource.Token);
+        int changes = 0;
+        client.ChannelsChanged += (_, _) => changes++;
+
+        _ = await client.GetChannelsAsync(TestContext.CancellationTokenSource.Token);
+        _ = await client.GetChannelsAsync(TestContext.CancellationTokenSource.Token);
+        Assert.AreEqual(1, changes);
+
+        name = "Game";
+        _ = await client.GetChannelsAsync(TestContext.CancellationTokenSource.Token);
+        Assert.AreEqual(2, changes);
+    }
+
+    [TestMethod]
     public async Task CallAsync_BeforeConnect_Fails()
     {
         await using WaveLinkClient client = new(new WaveLinkClientOptions { PortOverride = 1 });

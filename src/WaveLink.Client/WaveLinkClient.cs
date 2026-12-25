@@ -201,7 +201,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         );
     }
 
-    /// <summary>Retrieve the list of input devices and update the cached state.</summary>
+    /// <summary>Retrieve the list of input devices and update the cached state; raises the change event when it differs.</summary>
     public async Task<InputDevicesResult> GetInputDevicesAsync(CancellationToken ct = default)
     {
         InputDevicesResult result = await CallAsync(
@@ -210,8 +210,17 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
                 ct
             )
             .ConfigureAwait(false);
+        bool same = Same(
+            new InputDevicesResult { InputDevices = _inputDevices },
+            result,
+            WaveLinkJsonContext.Default.InputDevicesResult
+        );
         _inputDevices = result.InputDevices ?? [];
-        InputDevicesChanged?.Invoke(this, _inputDevices);
+        if (!same)
+        {
+            InputDevicesChanged?.Invoke(this, _inputDevices);
+        }
+
         return result;
     }
 
@@ -226,7 +235,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         );
     }
 
-    /// <summary>Retrieve the list of output devices and update the cached state.</summary>
+    /// <summary>Retrieve the list of output devices and update the cached state; raises the change event when it differs.</summary>
     public async Task<OutputDevicesResult> GetOutputDevicesAsync(CancellationToken ct = default)
     {
         OutputDevicesResult result = await CallAsync(
@@ -235,9 +244,20 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
                 ct
             )
             .ConfigureAwait(false);
+        bool same =
+            MainOutput is { } known
+            && Same(
+                new OutputDevicesResult { MainOutput = known, OutputDevices = _outputDevices },
+                result,
+                WaveLinkJsonContext.Default.OutputDevicesResult
+            );
         MainOutput = result.MainOutput;
         _outputDevices = result.OutputDevices ?? [];
-        OutputDevicesChanged?.Invoke(this, (result.MainOutput, _outputDevices));
+        if (!same)
+        {
+            OutputDevicesChanged?.Invoke(this, (result.MainOutput, _outputDevices));
+        }
+
         return result;
     }
 
@@ -252,7 +272,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         );
     }
 
-    /// <summary>Retrieve the list of channels and update the cached state.</summary>
+    /// <summary>Retrieve the list of channels and update the cached state; raises the change event when it differs.</summary>
     public async Task<ChannelsResult> GetChannelsAsync(CancellationToken ct = default)
     {
         ChannelsResult result = await CallAsync(
@@ -261,8 +281,17 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
                 ct
             )
             .ConfigureAwait(false);
+        bool same = Same(
+            new ChannelsResult { Channels = _channels },
+            result,
+            WaveLinkJsonContext.Default.ChannelsResult
+        );
         _channels = result.Channels ?? [];
-        ChannelsChanged?.Invoke(this, _channels);
+        if (!same)
+        {
+            ChannelsChanged?.Invoke(this, _channels);
+        }
+
         return result;
     }
 
@@ -278,7 +307,7 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
         return CallVoidAsync("addToChannel", p, WaveLinkJsonContext.Default.AddToChannelParams, ct);
     }
 
-    /// <summary>Retrieve the list of mixes and update the cached state.</summary>
+    /// <summary>Retrieve the list of mixes and update the cached state; raises the change event when it differs.</summary>
     public async Task<MixesResult> GetMixesAsync(CancellationToken ct = default)
     {
         MixesResult result = await CallAsync(
@@ -287,8 +316,17 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
                 ct
             )
             .ConfigureAwait(false);
+        bool same = Same(
+            new MixesResult { Mixes = _mixes },
+            result,
+            WaveLinkJsonContext.Default.MixesResult
+        );
         _mixes = result.Mixes ?? [];
-        MixesChanged?.Invoke(this, _mixes);
+        if (!same)
+        {
+            MixesChanged?.Invoke(this, _mixes);
+        }
+
         return result;
     }
 
@@ -788,6 +826,13 @@ public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsy
             _ = waiting.TrySetException(ConnectionClosed());
         }
     }
+
+    // A read raises a change only when Wave Link's answer differs from what was known, so a handler may read again.
+    private static bool Same<T>(T known, T answer, JsonTypeInfo<T> type) =>
+        JsonSerializer
+            .SerializeToUtf8Bytes(known, type)
+            .AsSpan()
+            .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(answer, type));
 
     private async Task SendTextAsync(string text, CancellationToken ct)
     {
