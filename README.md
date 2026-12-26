@@ -1,6 +1,6 @@
 # WaveLink.Client
 
-.NET client for [Elgato Wave Link](https://www.elgato.com/us/en/s/wave-link) 3 on this computer: volumes, mutes, mixes,
+.NET client for [Elgato Wave Link](https://www.elgato.com/us/en/s/wave-link) 3: volumes, mutes, mixes,
 input gain, effects, outputs, the soundboard, level meters and the mixers of other computers. The client keeps the whole
 mixer up to date by itself. Every request and answer is typed. Native AOT compatible, for `net11.0` and `net10.0`.
 
