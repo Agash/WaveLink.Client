@@ -1,93 +1,113 @@
 # WaveLink.Client
 
-Modern .NET client for the local WebSocket JSON-RPC API exposed by Elgato Wave Link 3.x.
-
-- Target: **.NET 11**, **C# 15**; also builds for .NET 10
-- Serializer: **System.Text.Json Source Generation** (100% Native AOT & Trimming compatible)
-- Extracted features: Supports hardware `DspEffects`, `IsGainLockOn`, and advanced `Channel` metadata.
-
-The library is designed to be:
-
-- Native AOT and trimming friendly
-- strongly typed and async-first
-- useful both for local automation and higher-level mixer/control applications
-
-See [PROTOCOL.md](/C:/repos/StreamWeaver/external/WaveLink.Client/PROTOCOL.md) for the wire format notes.
+.NET client for [Elgato Wave Link](https://www.elgato.com/us/en/s/wave-link) 3 on this computer: volumes, mutes, mixes,
+input gain, effects, outputs, the soundboard, level meters and the mixers of other computers. The client keeps the whole
+mixer up to date by itself. Every request and answer is typed. Native AOT compatible, for `net11.0` and `net10.0`.
 
 ## Install
 
-```bash
+```shell
 dotnet add package WaveLink.Client
+dotnet add package WaveLink.Client.DependencyInjection   # optional
 ```
 
-## Quick start
+There is nothing to turn on in Wave Link. It has to run, and its first setup has to be finished.
+
+## Use
 
 ```csharp
 using WaveLink.Client;
 
-var client = new WaveLinkClient();
-await client.ConnectAsync();
+await using WaveLinkClient waveLink = new();
+waveLink.ChannelChanged += (_, e) => Console.WriteLine($"{e.Value.Name}: {e.Value.Level}");
+await waveLink.ConnectAsync();
 
-var app = await client.GetApplicationInfoAsync();
-Console.WriteLine($"{app.Name} ({app.AppId}) rev {app.InterfaceRevision}");
-
-var inputs = await client.GetInputDevicesAsync();
-var outputs = await client.GetOutputDevicesAsync();
-
-// Subscribe to focused app + level meters
-await client.SetSubscriptionAsync(new SetSubscriptionParams
+Mix stream = waveLink.Mixer.Mixes.First(mix => mix.Name == "Stream Mix");
+foreach (Channel channel in waveLink.Mixer.Channels)
 {
-    FocusedAppChanged = new SubscriptionToggle { IsEnabled = true },
-    LevelMeterChanged = new LevelMeterSubscription { IsEnabled = true, Type = "all", Id = "all" }
-});
+    // Half as loud, and only for the stream.
+    await waveLink.SetChannelAsync(channel.Id, new() { Mixes = [new(stream.Id) { Level = 0.5 }] });
+}
+
+await waveLink.SetMixAsync(stream.Id, new() { IsMuted = true });
 ```
 
-## Consuming Events
+`Mixer` has everything once `ConnectAsync` is done, and follows every change from then on. It is a snapshot: what you got
+from it before stays as it was. Volumes go from 0 to 1.
 
-WaveLink.Client gives you two modern ways to consume real-time events.
+A request that Wave Link refuses, does not answer in time, or cannot get throws a `WaveLinkException`. Its `Error` says why
+when Wave Link did answer.
 
-### Option 1: Modern `IAsyncEnumerable<T>` (Recommended)
-You can use standard `await foreach` loops to process events asynchronously without dealing with traditional event handler memory leaks.
+| What | Methods | Events |
+|---|---|---|
+| Input devices | `SetInputAsync`: gain, mute, gain lock, mic/PC mix, effects | `InputDevicesChanged`, `InputDeviceChanged` |
+| Output devices | `SetOutputAsync`: volume, mute, the mix it plays; `SetMainOutputAsync` | `OutputDevicesChanged`, `OutputDeviceChanged` |
+| Channels | `SetChannelAsync`: volume, mute, both within a mix, effects; `AddAppToChannelAsync` | `ChannelsChanged`, `ChannelChanged` |
+| Mixes | `SetMixAsync`: volume, mute | `MixesChanged`, `MixChanged` |
+| Soundboard | `TriggerSoundAsync`, `TriggerRandomSoundAsync` | `SoundsChanged`, `SoundChanged`, `SoundCategoriesChanged` |
+| Level meters | `FollowLevelAsync` | `LevelsChanged` |
+| App in front | `FollowFocusedAppAsync` | `FocusedAppChanged` |
+| Mixers of other computers | `SetChannelAsync`, `SetMixAsync` | `RemoteMixersChanged` |
+| Window | `SetWindowModeAsync` | `WindowModeChanged` |
+| Stream Deck | `SetConnectedStreamDecksAsync` | `ProfileRequested` |
+
+### Changing
+
+A change has only what you set in it, and the rest stays:
 
 ```csharp
-// Runs asynchronously in the background
-_ = Task.Run(async () => 
-{
-    await foreach (var meters in client.StreamLevelMetersAsync(cancellationToken))
-    {
-        Console.WriteLine($"Meters updated. Channels={meters.Channels?.Count ?? 0}");
-    }
-});
-
-_ = Task.Run(async () => 
-{
-    await foreach (var app in client.StreamFocusedAppChangesAsync(cancellationToken))
-    {
-        Console.WriteLine($"Focused App Changed: {app.Name} -> {app.Channel?.Id}");
-    }
-});
+InputDevice microphone = waveLink.Mixer.InputDevices[0];
+await waveLink.SetInputAsync(microphone.Id, microphone.Inputs[0].Id, new() { Gain = 0.6, IsMuted = false });
 ```
 
-### Option 2: Traditional .NET Events
+### Level meters and the app in front
+
+Wave Link tells these only while somebody asks for them:
+
 ```csharp
-client.FocusedAppChanged += (_, e) => Console.WriteLine($"Focused: {e.Name} -> {e.Channel?.Id}");
-client.LevelMeterChanged += (_, m) => Console.WriteLine($"Meters updated.");
+waveLink.LevelsChanged += (_, e) => Console.WriteLine(e.Value.Mixes.FirstOrDefault()?.Left);
+await using IAsyncDisposable following = await waveLink.FollowLevelAsync(new(LevelSourceType.Mix, stream.Id));
 ```
 
-## Sample
+The same volume can be followed from several places; the client asks once and stops with the last of them. Wave Link shares
+this between all programs that are connected to it, and goes on when one of them leaves. So dispose what you follow before
+you disconnect.
 
-The repository includes a console sample:
+### Connection
 
-```bash
-dotnet run --project samples/WaveLink.Console
+The client finds the port by itself. On Windows, Wave Link writes the port it picked at its start into a file; on macOS the
+client tries the ports 1884 to 1893. `WaveLinkClientOptions` takes another file or port.
+
+It does not connect again by itself. `Disconnected` occurs when the connection ends, and `ConnectAsync` opens a new one and
+reads the mixer again:
+
+```csharp
+waveLink.Disconnected += (_, _) => Console.WriteLine("Wave Link is gone.");
 ```
 
-## Development
+### Methods of newer versions
 
-```bash
-dotnet build WaveLink.Client.slnx -c Release
+`SendAsync` sends a request the client has no method for, with the types of your own source-generated JSON context.
+`UnknownNotificationReceived` passes on the notifications it does not know.
+
+## Dependency injection
+
+```csharp
+using WaveLink.Client.DependencyInjection;
+
+services.AddWaveLinkClient(options => options.RequestTimeout = TimeSpan.FromSeconds(2));
 ```
 
-## Notes
-- This is a reverse-engineered client based on the Stream Deck plugin behavior.
-- Unknown fields introduced by newer Wave Link updates are safely preserved inside `ExtensionData` dictionaries.
+This registers one `WaveLinkClient` for the whole application.
+
+## What was tested
+
+The client is tested against Wave Link 3.5 on Windows. Older versions of Wave Link 3 have no soundboard and no mixers of
+other computers, and those parts of the mixer stay empty. The soundboard, the hardware effects and the mixers of other
+computers are tested only against a stand-in so far, and so is everything on macOS.
+
+Elgato does not document the protocol. [PROTOCOL.md](PROTOCOL.md) does.
+
+## License
+
+[MIT](LICENSE). Wave Link is a product of Elgato; this project is not affiliated with it.

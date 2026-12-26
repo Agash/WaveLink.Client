@@ -1,346 +1,95 @@
-# Wave Link Local WebSocket Protocol (Wave Link 3.x)
+# The protocol of Wave Link 3
 
-This document describes the **local WebSocket JSON-RPC protocol** used by **Elgato Wave Link** and exercised by the **official Stream Deck “Wave Link 3” plugin**.
+Wave Link has a WebSocket server for the Stream Deck, and other programs can use it as well. Elgato does not document it.
+This describes Wave Link 3.5 (interface revision 3) on Windows.
 
-> Notes  
-> - Transport is **local-only** (`127.0.0.1`).  
-> - Payloads are **JSON-RPC 2.0**.  
-> - This protocol is not an official public spec from Elgato; it is based on observable behavior and the plugin’s request/notification shapes.
+## Connection
 
----
+`ws://127.0.0.1:<port>/`, only from the same computer.
 
-## 1. Transport
+- **Port.** Wave Link picks one at each start and writes it to
+  `%LOCALAPPDATA%\Packages\Elgato.WaveLink_g54w8ztgkx496\LocalState\ws-info.json` as `{"port": 42148}`. `-1` means that
+  the server could not start. The file is missing until the first setup is finished. Older versions listen on one of the
+  ports 1884 to 1893.
+- **Origin.** The handshake needs the header `Origin: streamdeck://`. Any other, or none, is answered with 401.
+- **Closing.** Wave Link ends the connection without answering a close frame.
 
-### 1.1 WebSocket URL
-`ws://127.0.0.1:<port>`
+Several programs can be connected. An answer goes to the one that asked; a notification goes to all, including the one
+that caused it, and can arrive before the answer.
 
-### 1.2 Port discovery
-Wave Link exposes a **single port** written to a JSON file.
+## Messages
 
-The official Stream Deck plugin attempts, in order:
+[JSON-RPC 2.0](https://www.jsonrpc.org/specification) in text messages, with whole numbers as ids and objects as
+parameters. Names are in camel case, and what has no value is left out.
 
-1. Read `ws-info.json` and use the `port` value.
-2. If the file cannot be read / parsed, scan the fallback port range **1884–1893**.
-
-#### Windows ws-info.json path (from official plugin)
-The plugin derives the file path from `%APPDATA%` by replacing the `Roaming` segment:
-
-`%APPDATA%` → `...\AppData\Roaming`  
-becomes  
-`...\AppData\Local\Packages\Elgato.WaveLink_g54w8ztgkx496\LocalState\ws-info.json`
-
-So the resulting Windows path is typically:
-
-`%LOCALAPPDATA%\Packages\Elgato.WaveLink_g54w8ztgkx496\LocalState\ws-info.json`
-
-#### ws-info.json format
 ```json
-{ "port": 1884 }
+{"jsonrpc":"2.0","id":1,"method":"setMix","params":{"id":"PCM_IN_01_V_02_SD2","level":0.5}}
+{"jsonrpc":"2.0","id":1,"result":{"id":"PCM_IN_01_V_02_SD2","level":0.5}}
+{"jsonrpc":"2.0","method":"mixChanged","params":{"id":"PCM_IN_01_V_02_SD2","name":"Stream Mix","level":0.5}}
 ```
 
-### 1.3 Handshake headers
-The official plugin sets:
-
-- `Origin: streamdeck://`
-
-Your client should set this header for maximum compatibility.
-
----
-
-## 2. Message Format: JSON-RPC 2.0
-
-All frames are UTF-8 JSON.
-
-### 2.1 Request (client → server)
-```json
-{
-  "id": 1,
-  "jsonrpc": "2.0",
-  "method": "getApplicationInfo",
-  "params": null
-}
-```
-
-Notes:
-- `id` is an integer chosen by the client.
-- `jsonrpc` must be `"2.0"`.
-- `params` is commonly `null` for no parameters (the official plugin may omit params for some calls).
-
-### 2.2 Response (server → client)
-Success:
-```json
-{ "jsonrpc": "2.0", "id": 1, "result": { } }
-```
-
-Error:
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "error": { "code": -32601, "message": "Method not found" }
-}
-```
-
-### 2.3 Notification (server → client)
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "inputDevicesChanged",
-  "params": { "inputDevices": [ /* ... */ ] }
-}
-```
-
-Notifications have **no `id`**.
-
----
-
-## 3. RPC Methods
-
-Method names used by the official Stream Deck plugin:
-
-| Method | Purpose |
+| Error | Meaning |
 |---|---|
-| `getApplicationInfo` | Identify server + protocol revision |
-| `setPluginInfo` | Inform Wave Link which Stream Deck device/plugin is connected (optional for 3rd-party clients) |
-| `getInputDevices` | List input devices and their inputs |
-| `setInputDevice` | Update input(s) on a device (mute/gain/mic-pc-mix/effects/dspEffects) |
-| `getOutputDevices` | List output devices and main output selection |
-| `setOutputDevice` | Update output device (mute/level) OR set main output |
-| `getChannels` | List channels (including apps, per-mix data, and overall channel states) |
-| `setChannel` | Update channel properties (overall mute/level, per mix, channel effects) |
-| `addToChannel` | Route a focused app into a channel |
-| `getMixes` | List mixes |
-| `setMix` | Update mix properties |
-| `setSubscription` | Enable/disable notifications (e.g., focused app, level meters) |
+| -32700 | The message is no JSON. |
+| -32600 | It is no request. |
+| -32601 | There is no such method. |
+| -32602 | A parameter is missing or wrong, which includes the id of something that is not there. |
+| -32603 | Wave Link failed. |
+| -32001 | It is not possible now, such as a random sound without any sounds. |
 
----
+## Methods
 
-## 4. Data Shapes
+Values in a change that are left out stay as they are. Levels go from 0 to 1.
 
-This section lists **minimum fields required** by the official plugin and the TS Beta 4 types, plus known optional fields reverse-engineered from the JS source.
+| Method | Parameters | Result |
+|---|---|---|
+| `getApplicationInfo` | | `appID` (`EWL`), `name`, `version`, `build`, `operatingSystem`, `interfaceRevision` |
+| `getInputDevices` | | `inputDevices` |
+| `setInputDevice` | `id`, `inputs`: `[{id, gain: {value}, isMuted, isGainLockOn, micPcMix: {value}, effects: [{id, isEnabled}], dspEffects}]` | what was sent |
+| `getOutputDevices` | | `mainOutput`: `{outputDeviceId, outputId}`, `outputDevices` |
+| `setOutputDevice` | `mainOutput`: `{outputDeviceId, outputId}` or `outputDevice`: `{id, outputs: [{id, level, isMuted, mixId}]}`; an empty `mixId` takes the output out of its mix | what was sent |
+| `getChannels` | | `channels` |
+| `setChannel` | `id`, `level`, `isMuted`, `mixes`: `[{id, level, isMuted}]`, `effects`: `[{id, isEnabled}]` | what was sent |
+| `addToChannel` | `appId`, `channelId` of a software channel | the channel |
+| `getMixes` | | `mixes` |
+| `setMix` | `id`, `level`, `isMuted` | what was sent |
+| `setSubscription` | `focusedAppChanged`: `{isEnabled}` or `levelMeterChanged`: `{type, id, subId, isEnabled}` with the type `input`, `output`, `channel` or `mix` | what was sent |
+| `getSounds` | | `sounds` |
+| `getSoundCategories` | | `categories` |
+| `triggerSound` | `id` | nothing |
+| `triggerRandomSound` | `scope`: `all`, `category` or `uncategorized`; `categoryId` | `id` |
+| `getRemoteMixers` | | `remoteMixers` |
+| `getWindowMode` | | `windowMode`: `fullSized`, `compacted` or `horizontalCompact` |
+| `setWindowMode` | `windowMode`, `settings`: `{mixId}` | nothing |
+| `setPluginInfo` | `connectedDevices`: of `SD`, `SDMini`, `SDXL`, `SDPlus`, `SDNeo`, `SDPlusXL` | nothing |
 
-### 4.1 ApplicationInfo (`getApplicationInfo`)
-```json
-{
-  "appID": "EWL",
-  "name": "Elgato Wave Link",
-  "interfaceRevision": 1
-}
-```
+A subscription to a level meter is for one thing. It belongs to Wave Link and not to the connection: all programs get
+its notifications, and it goes on when the one that asked for it leaves.
 
-- The official plugin checks `appID === "EWL"` and `interfaceRevision >= 1`.
+## Notifications
 
-### 4.2 Input devices (`getInputDevices`)
-Result:
-```json
-{ "inputDevices": [ /* InputDevice[] */ ] }
-```
-
-InputDevice (common fields):
-- `id: string`
-- `name: string`
-- `isWaveDevice: boolean` (observed by plugin)
-- `inputs: Input[]`
-
-Input (common fields):
-- `id: string`
-- `name: string`
-- `isMuted?: boolean`
-- `isGainLockOn?: boolean` (Hardware level gain-lock state)
-- `gain?: { "value": number, "max"?: number }`  
-  - `value` is **normalized 0..1**
-  - `max` is used by the plugin to map normalized value to dB (actual dB = value × max)
-- `micPcMix?: { "value": number, "isInverted"?: boolean }` (normalized 0..1)
-- `effects?: Effect[]` (Software audio effects)
-- `dspEffects?: Effect[]` (Hardware DSP audio effects)
-
-Effect:
-- `id: string`
-- `name: string`
-- `isEnabled: boolean`
-- `isSupported: boolean`
-
-### 4.3 Output devices (`getOutputDevices`)
-Result:
-```json
-{
-  "mainOutput": { "outputDeviceId": "...", "outputId": "..." },
-  "outputDevices": [ /* OutputDevice[] */ ]
-}
-```
-
-OutputDevice:
-- `id: string`
-- `name: string`
-- `isWaveDevice?: boolean`
-- `outputs: Output[]`
-
-Output:
-- `id: string`
-- `name: string`
-- `isMuted?: boolean`
-- `level: number` (normalized 0..1)
-
-### 4.4 Channels (`getChannels`)
-Result:
-```json
-{ "channels": [ /* Channel[] */ ] }
-```
-
-Channel (common fields):
-- `id: string`
-- `name: string`
-- `type: string` (e.g., `"Software"`)
-- `isMuted?: boolean` (Overall channel mute)
-- `level?: number` (Overall channel volume, 0..1)
-- `image?: ChannelImage`
-- `apps: App[]`
-- `mixes: ChannelMix[]`
-- `effects?: Effect[]` (Software effects applied to this channel)
-
-ChannelImage:
-- `imgData?: string` (Base64 or path string)
-- `isAppIcon?: boolean`
-- `name?: string`
-
-App:
-- `id: string`
-- `name: string`
-
-ChannelMix:
-- `mixId: string`
-- `isMuted: boolean`
-- `level: number` (0..1)
-
-### 4.5 Mixes (`getMixes`)
-Result:
-```json
-{ "mixes":[ /* Mix[] */ ] }
-```
-
-Mix:
-- `id: string`
-- `name: string`
-- `isMuted: boolean`
-- `level: number`
-- `image?: ChannelImage`
-
----
-
-## 5. Setter Params (Requests)
-
-### 5.1 `setInputDevice`
-```json
-{
-  "id": "<inputDeviceId>",
-  "inputs":[
-    {
-      "id": "<inputId>",
-      "isMuted": true,
-      "isGainLockOn": false,
-      "gain": { "value": 0.42 },
-      "micPcMix": { "value": 0.75 },
-      "effects": [ { "id": "eq", "isEnabled": true } ],
-      "dspEffects": [ { "id": "clipguard", "isEnabled": true } ]
-    }
-  ]
-}
-```
-
-### 5.2 `setOutputDevice`
-Two shapes are used:
-
-**(A) Update outputs on a device**
-```json
-{
-  "outputDevice": {
-    "id": "<outputDeviceId>",
-    "outputs":[
-      { "id": "<outputId>", "isMuted": false, "level": 0.5 }
-    ]
-  }
-}
-```
-
-**(B) Set main output**
-```json
-{
-  "mainOutput": {
-    "outputDeviceId": "<outputDeviceId>",
-    "outputId": "<outputId>"
-  }
-}
-```
-
-### 5.3 `setChannel`
-The protocol supports partial updates. You can update mixes, the overall channel level, or applied software effects:
-```json
-{
-  "id": "<channelId>",
-  "isMuted": false,
-  "level": 0.8,
-  "mixes":[
-    { "mixId": "<mixId>", "isMuted": false, "level": 0.9 }
-  ],
-  "effects":[
-    { "id": "<effectId>", "isEnabled": true }
-  ]
-}
-```
-
-### 5.4 `setMix`
-Partial update example:
-```json
-{ "id": "<mixId>", "isMuted": false, "level": 0.85 }
-```
-
-### 5.5 `addToChannel`
-```json
-{ "appId": "<appId>", "channelId": "<channelId>" }
-```
-
-### 5.6 `setSubscription`
-Enable/disable notifications:
-```json
-{
-  "focusedAppChanged": { "isEnabled": true },
-  "levelMeterChanged": { "isEnabled": true, "type": "channel", "id": "all" }
-}
-```
-
-`levelMeterChanged` subscriptions are **filterable** by:
-- `type`: `"input" | "output" | "channel" | "mix" | ""`
-- `id`: specific id or `"all"`
-- `subId`: specific subId (often used to narrow down mixes)
-
----
-
-## 6. Notifications
-
-Notifications observed in the official plugin:
-
-| method | params |
+| Notification | Parameters |
 |---|---|
-| `createProfileRequested` | `{ deviceType: string, mixes: string[] }` |
-| `inputDevicesChanged` | `{ inputDevices: InputDevice[] }` |
-| `inputDeviceChanged` | `{ id: string, inputs: Input[] }` (partial updates, merges `isGainLockOn`, `dspEffects`, etc.) |
-| `outputDevicesChanged` | `{ mainOutput: MainOutput, outputDevices: OutputDevice[] }` |
-| `outputDeviceChanged` | `{ id: string, outputs: Output[] }` (partial updates) |
-| `channelsChanged` | `{ channels: Channel[] }` |
-| `channelChanged` | `{ id: string, isMuted, level, image, effects, mixes, ... }` (partial updates) |
-| `mixesChanged` | `{ mixes: Mix[] }` |
-| `mixChanged` | `{ id: string, ... }` |
-| `levelMeterChanged` | `{ inputDevices: Meter[], outputDevices: Meter[], channels: Meter[], mixes: Meter[] }` |
-| `focusedAppChanged` | `{ id: string, name: string, channel: { id: string } }` |
+| `inputDevicesChanged`, `outputDevicesChanged`, `channelsChanged`, `mixesChanged`, `soundCategoriesChanged`, `remoteMixersChanged` | the whole list, as its `get` method gives it |
+| `soundsChanged` | the whole list without pictures |
+| `inputDeviceChanged`, `outputDeviceChanged`, `channelChanged`, `mixChanged`, `soundChanged` | the id, the name and what changed |
+| `windowModeChanged` | `windowMode` |
+| `levelMeterChanged` | `inputDevices`, `outputDevices`, `channels` and `mixes`: `[{id, subId, levelLeftPercentage, levelRightPercentage}]`, which go from 0 to 1 in spite of their names |
+| `focusedAppChanged` | `id`, `name`, `channel`: `{id, name}` when it is on one |
+| `createProfileRequested` | `deviceType`, `mixes`: the ids of the mixes |
 
-Meter entry:
-- `id: string`
-- `levelLeftPercentage: number`
-- `levelRightPercentage: number`
+A device change lists only the inputs or outputs that changed. A channel change lists all its mixes when one of
+them changed. In a sound change, a `categoryId` of `null` means that the sound has no category any more, and `progress`
+goes from 0 to 1, four times a second.
 
----
+## Things
 
-## 7. Compatibility Notes: Official Plugin
-
-- **Source of truth:** This repo prefers behavior verified from the **official Stream Deck plugin**.
-- Wave Link server may include additional fields not covered here; clients should ignore unknown fields.
+- **Input device**: `id`, `name`, `deviceType`, `inputs`: `[{id, name, gain, isMuted, isGainLockOn, micPcMix, effects, dspEffects}]`.
+  `gain` has `value` from 0 to 1, and `min`, `max`, `unit` and `lookUpTable` to show it.
+- **Output device**: `id`, `name`, `deviceType`, `outputs`: `[{id, name, level, isMuted, mixId, supportsMute}]`.
+  `supportsMute` is there only when it is `false`.
+- **Channel**: `id`, `name`, `type`, `level`, `isMuted`, `mixes`: `[{id, level, isMuted}]`, `apps`: `[{id, name}]`,
+  `effects`: `[{id, name, isEnabled}]`, `image`: `{imgData, isAppIcon}` with a PNG in Base64.
+- **Mix**: `id`, `name`, `level`, `isMuted`, `image`: `{name}`.
+- **Sound**: `id`, `friendlyName`, `categoryId`, `isPlaying`, `progress`, `image`: `{imgData, isUserImage}`.
+- **Remote mixer**: `id`, `name`, `channels`, `mixes`. `setChannel` and `setMix` take their ids too.
