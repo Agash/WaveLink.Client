@@ -1,1218 +1,726 @@
-using System.Buffers;
-using System.Collections.Concurrent;
-using System.Net.WebSockets;
-using System.Runtime.CompilerServices;
-using System.Text;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
-using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using WaveLink.Client.Internal;
 
 namespace WaveLink.Client;
 
 /// <summary>
-/// A client for the local Wave Link JSON-RPC WebSocket API.
-/// Use this to connect to a running Wave Link instance and call its RPC methods or receive notifications.
+/// Controls Elgato Wave Link 3 on this computer, and follows what changes in it. The client can be used from several
+/// threads at once. Every request throws a <see cref="WaveLinkException"/> when Wave Link refuses it, does not answer in
+/// time, or is not connected. The events come one after another, in the order Wave Link sent them.
 /// </summary>
-/// <remarks>
-/// Create a new <see cref="WaveLinkClient"/> instance.
-/// </remarks>
-/// <param name="options">Optional client options.</param>
-public sealed class WaveLinkClient(WaveLinkClientOptions? options = null) : IAsyncDisposable
+/// <param name="options">Where Wave Link listens, and how long to wait for it.</param>
+/// <param name="logger">The logger.</param>
+public sealed partial class WaveLinkClient(
+    WaveLinkClientOptions? options = null,
+    ILogger<WaveLinkClient>? logger = null
+) : IAsyncDisposable
 {
-    private readonly WaveLinkClientOptions _options = options ?? new WaveLinkClientOptions();
-    private readonly ClientWebSocket _ws = new();
-    private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonRpcResponse>> _pending =
-        new();
+    private const string WaveLinkAppId = "EWL";
 
-    private Task? _recvLoop;
-    private int _nextId;
-    private volatile bool _closed;
+    private readonly WaveLinkClientOptions _options = options ?? new();
+    private readonly ILogger _logger = logger ?? NullLogger<WaveLinkClient>.Instance;
 
-    // Cached state (optional but handy for consumers)
-    /// <summary>Information about the connected Wave Link application or <c>null</c> if not connected.</summary>
-    public ApplicationInfo? ApplicationInfo { get; private set; }
+    [SuppressMessage(
+        "Usage",
+        "CA2213",
+        Justification = "Holds nothing to free while its wait handle is unused, and a caller may still release it."
+    )]
+    private readonly SemaphoreSlim _changing = new(1, 1);
+    private Session? _session;
+    private bool _isDisposed;
 
-    /// <summary>Current cached list of input devices.</summary>
-    public IReadOnlyList<InputDevice> InputDevices => _inputDevices;
+    /// <summary>Occurs when input devices came or went.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<InputDevice>>>? InputDevicesChanged;
 
-    /// <summary>Current cached list of output devices.</summary>
-    public IReadOnlyList<OutputDevice> OutputDevices => _outputDevices;
+    /// <summary>Occurs when something changed on an input device.</summary>
+    public event EventHandler<ValueEventArgs<InputDevice>>? InputDeviceChanged;
 
-    /// <summary>Current cached selected main output, or <c>null</c>.</summary>
-    public MainOutput? MainOutput { get; private set; }
+    /// <summary>Occurs when output devices came or went, or <see cref="WaveLinkMixer.MainOutput"/> changed.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<OutputDevice>>>? OutputDevicesChanged;
 
-    /// <summary>Current cached list of channels.</summary>
-    public IReadOnlyList<Channel> Channels => _channels;
+    /// <summary>Occurs when something changed on an output device.</summary>
+    public event EventHandler<ValueEventArgs<OutputDevice>>? OutputDeviceChanged;
 
-    /// <summary>Current cached list of mixes.</summary>
-    public IReadOnlyList<Mix> Mixes => _mixes;
+    /// <summary>Occurs when channels came, went or moved.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<Channel>>>? ChannelsChanged;
 
-    /// <summary>Latest received level meter values, or <c>null</c>.</summary>
-    public LevelMeterChangedParams? LevelMeters { get; private set; }
+    /// <summary>Occurs when something changed on a channel.</summary>
+    public event EventHandler<ValueEventArgs<Channel>>? ChannelChanged;
 
-    /// <summary>Latest focused app information, or <c>null</c>.</summary>
-    public FocusedAppChangedParams? FocusedApp { get; private set; }
+    /// <summary>Occurs when mixes came, went or moved.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<Mix>>>? MixesChanged;
 
-    private List<InputDevice> _inputDevices = [];
-    private List<OutputDevice> _outputDevices = [];
-    private List<Channel> _channels = [];
-    private List<Mix> _mixes = [];
+    /// <summary>Occurs when something changed on a mix.</summary>
+    public event EventHandler<ValueEventArgs<Mix>>? MixChanged;
 
-    #region Standard Events
+    /// <summary>Occurs when sounds of the soundboard came, went or moved.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<Sound>>>? SoundsChanged;
 
-    /// <summary>Raised when the WebSocket connection is disconnected.</summary>
+    /// <summary>Occurs when something changed on a sound, and four times a second while it plays.</summary>
+    public event EventHandler<ValueEventArgs<Sound>>? SoundChanged;
+
+    /// <summary>Occurs when the categories of the soundboard changed.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<SoundCategory>>>? SoundCategoriesChanged;
+
+    /// <summary>Occurs when something changed on the mixers of other computers.</summary>
+    public event EventHandler<ValueEventArgs<IReadOnlyList<RemoteMixer>>>? RemoteMixersChanged;
+
+    /// <summary>Occurs when Wave Link shows its window another way.</summary>
+    public event EventHandler<ValueEventArgs<WindowMode>>? WindowModeChanged;
+
+    /// <summary>
+    /// Occurs up to twenty times a second while a volume followed with <see cref="FollowLevelAsync"/> changes.
+    /// </summary>
+    public event EventHandler<ValueEventArgs<LevelMeters>>? LevelsChanged;
+
+    /// <summary>Occurs when another app came to the front, while <see cref="FollowFocusedAppAsync"/> asks for it.</summary>
+    public event EventHandler<ValueEventArgs<FocusedApp>>? FocusedAppChanged;
+
+    /// <summary>Occurs when the user asks Wave Link to export a profile for a Stream Deck.</summary>
+    public event EventHandler<ValueEventArgs<ProfileRequest>>? ProfileRequested;
+
+    /// <summary>Occurs when Wave Link sends a notification none of the others is for.</summary>
+    public event EventHandler<ValueEventArgs<WaveLinkNotification>>? UnknownNotificationReceived;
+
+    /// <summary>Occurs when a connection has ended, whichever side ended it.</summary>
     public event EventHandler? Disconnected;
 
-    /// <summary>Raised when the full input device list is updated.</summary>
-    public event EventHandler<IReadOnlyList<InputDevice>>? InputDevicesChanged;
+    /// <summary>Gets a value indicating whether Wave Link is connected.</summary>
+    public bool IsConnected => _session is { Connection.Completion.IsCompleted: false };
 
-    /// <summary>Raised when a single input device is added or updated.</summary>
-    public event EventHandler<InputDevice>? InputDeviceChanged;
+    /// <summary>Gets the Wave Link that is or was connected last, or null before the first connection.</summary>
+    public ApplicationInfo? Application => _session?.Application;
 
-    /// <summary>Raised when the main output or output devices list changes.</summary>
-    public event EventHandler<(
-        MainOutput mainOutput,
-        IReadOnlyList<OutputDevice> outputDevices
-    )>? OutputDevicesChanged;
+    /// <summary>
+    /// Gets everything Wave Link has. It is complete once connected and follows every change; what was got before does
+    /// not change.
+    /// </summary>
+    public WaveLinkMixer Mixer => _session?.State.Mixer ?? new();
 
-    /// <summary>Raised when a single output device is added or updated.</summary>
-    public event EventHandler<OutputDevice>? OutputDeviceChanged;
-
-    /// <summary>Raised when the list of channels changes.</summary>
-    public event EventHandler<IReadOnlyList<Channel>>? ChannelsChanged;
-
-    /// <summary>Raised when a single channel is added or updated.</summary>
-    public event EventHandler<Channel>? ChannelChanged;
-
-    /// <summary>Raised when the list of mixes changes.</summary>
-    public event EventHandler<IReadOnlyList<Mix>>? MixesChanged;
-
-    /// <summary>Raised when a single mix is added or updated.</summary>
-    public event EventHandler<Mix>? MixChanged;
-
-    /// <summary>Raised when level meter values are received.</summary>
-    public event EventHandler<LevelMeterChangedParams>? LevelMeterChanged;
-
-    /// <summary>Raised when focused app information changes.</summary>
-    public event EventHandler<FocusedAppChangedParams>? FocusedAppChanged;
-
-    /// <summary>Raised when a create-profile request is received from the server.</summary>
-    public event EventHandler<CreateProfileRequestedParams>? CreateProfileRequested;
-
-    #endregion
-
-    /// <summary>Connects to the local Wave Link WebSocket and performs an initial handshake.</summary>
-    /// <param name="cancellationToken">Cancellation token to cancel the connect operation.</param>
-    public async Task ConnectAsync(CancellationToken cancellationToken = default)
+    /// <summary>Connects to Wave Link and reads the mixer. Does nothing when it is connected already.</summary>
+    /// <param name="ct">Cancels the connecting.</param>
+    /// <returns>A task that ends when Wave Link is connected.</returns>
+    /// <exception cref="WaveLinkException">Wave Link is not running, or is none this client understands.</exception>
+    public async Task ConnectAsync(CancellationToken ct = default)
     {
-        if (_ws.State is WebSocketState.Open or WebSocketState.Connecting)
-        {
-            return;
-        }
-
-        int port = _options.PortOverride
-            ?? await DiscoverPortAsync(cancellationToken).ConfigureAwait(false);
-        Uri uri = new($"ws://127.0.0.1:{port}");
-
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken
-        );
-        timeoutCts.CancelAfter(_options.ConnectTimeout);
-
-        _ws.Options.SetRequestHeader("Origin", _options.OriginHeader);
-
+        await _changing.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await _ws.ConnectAsync(uri, timeoutCts.Token).ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
+            if (IsConnected)
+            {
+                return;
+            }
+
+            await CloseAsync().ConfigureAwait(false);
+            _session = await OpenAsync(ct).ConfigureAwait(false);
+            LogConnected(_logger, _session.Application.Version);
+            _ = ReportEndAsync(_session.Connection);
         }
-        catch (Exception ex)
+        finally
         {
-            throw new WaveLinkException($"Failed to connect to Wave Link WebSocket at {uri}.", ex);
-        }
-
-        _recvLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token), CancellationToken.None);
-
-        // Basic validation handshake
-        ApplicationInfo info = await GetApplicationInfoAsync(cancellationToken)
-            .ConfigureAwait(false);
-        ApplicationInfo = info;
-
-        if (!string.Equals(info.AppId, "EWL", StringComparison.Ordinal))
-        {
-            throw new WaveLinkException(
-                $"Connected server returned unexpected appID '{info.AppId}'."
-            );
-        }
-
-        if (info.InterfaceRevision < 1)
-        {
-            throw new WaveLinkException(
-                $"Connected server returned unsupported interfaceRevision {info.InterfaceRevision}."
-            );
+            _ = _changing.Release();
         }
     }
 
-    /// <summary>Dispose the client and close the underlying WebSocket connection.</summary>
+    /// <summary>Closes the connection. <see cref="ConnectAsync"/> opens a new one.</summary>
+    /// <param name="ct">Cancels the wait for a connecting that is under way.</param>
+    /// <returns>A task that ends when the connection is closed.</returns>
+    public async Task DisconnectAsync(CancellationToken ct = default)
+    {
+        await _changing.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await CloseAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _ = _changing.Release();
+        }
+    }
+
+    /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
+        await _changing.WaitAsync().ConfigureAwait(false);
         try
         {
-            await _cts.CancelAsync().ConfigureAwait(false);
-            if (_ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                try
-                {
-                    await _ws.CloseAsync(
-                            WebSocketCloseStatus.NormalClosure,
-                            "Dispose",
-                            CancellationToken.None
-                        )
-                        .ConfigureAwait(false);
-                }
-                catch
-                { /* ignore */
-                }
-            }
+            _isDisposed = true;
+            await CloseAsync().ConfigureAwait(false);
         }
         finally
         {
-            _ws.Dispose();
-            _cts.Dispose();
+            _ = _changing.Release();
         }
     }
 
-    #region Public RPC API (AOT Compatible)
-
-    /// <summary>Get application information from the connected Wave Link instance.</summary>
-    public Task<ApplicationInfo> GetApplicationInfoAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Reads the whole mixer again. It is only needed after a change Wave Link does not tell about.
+    /// </summary>
+    /// <param name="ct">Cancels the wait for the answers.</param>
+    /// <returns>The mixer.</returns>
+    public async Task<WaveLinkMixer> RefreshAsync(CancellationToken ct = default)
     {
-        return CallAsync("getApplicationInfo", WaveLinkJsonContext.Default.ApplicationInfo, ct);
-    }
-
-    /// <summary>Send plugin information to the server.</summary>
-    public Task SetPluginInfoAsync(SetPluginInfoParams info, CancellationToken ct = default)
-    {
-        return CallVoidAsync(
-            "setPluginInfo",
-            info,
-            WaveLinkJsonContext.Default.SetPluginInfoParams,
-            ct
-        );
-    }
-
-    /// <summary>Retrieve the list of input devices and update the cached state; raises the change event when it differs.</summary>
-    public async Task<InputDevicesResult> GetInputDevicesAsync(CancellationToken ct = default)
-    {
-        InputDevicesResult result = await CallAsync(
-                "getInputDevices",
-                WaveLinkJsonContext.Default.InputDevicesResult,
-                ct
-            )
+        Session session = Connected();
+        await ReadMixerAsync(session.Connection, session.State, session.Application, ct)
             .ConfigureAwait(false);
-        bool same = Same(
-            new InputDevicesResult { InputDevices = _inputDevices },
-            result,
-            WaveLinkJsonContext.Default.InputDevicesResult
-        );
-        _inputDevices = result.InputDevices ?? [];
-        if (!same)
-        {
-            InputDevicesChanged?.Invoke(this, _inputDevices);
-        }
-
-        return result;
+        return session.State.Mixer;
     }
 
-    /// <summary>Update an input device configuration.</summary>
-    public Task SetInputDeviceAsync(SetInputDeviceParams p, CancellationToken ct = default)
-    {
-        return CallVoidAsync(
+    /// <summary>Changes an input of an input device.</summary>
+    /// <param name="deviceId">The id of the device.</param>
+    /// <param name="inputId">The id of the input.</param>
+    /// <param name="change">What to change.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetInputAsync(
+        string deviceId,
+        string inputId,
+        InputChange change,
+        CancellationToken ct = default
+    ) =>
+        DoAsync(
             "setInputDevice",
-            p,
-            WaveLinkJsonContext.Default.SetInputDeviceParams,
+            new()
+            {
+                ["id"] = deviceId,
+                ["inputs"] = new JsonArray(
+                    WithId(inputId, change, WaveLinkJsonContext.Default.InputChange)
+                ),
+            },
             ct
         );
-    }
 
-    /// <summary>Retrieve the list of output devices and update the cached state; raises the change event when it differs.</summary>
-    public async Task<OutputDevicesResult> GetOutputDevicesAsync(CancellationToken ct = default)
-    {
-        OutputDevicesResult result = await CallAsync(
-                "getOutputDevices",
-                WaveLinkJsonContext.Default.OutputDevicesResult,
-                ct
-            )
-            .ConfigureAwait(false);
-        bool same =
-            MainOutput is { } known
-            && Same(
-                new OutputDevicesResult { MainOutput = known, OutputDevices = _outputDevices },
-                result,
-                WaveLinkJsonContext.Default.OutputDevicesResult
-            );
-        MainOutput = result.MainOutput;
-        _outputDevices = result.OutputDevices ?? [];
-        if (!same)
-        {
-            OutputDevicesChanged?.Invoke(this, (result.MainOutput, _outputDevices));
-        }
-
-        return result;
-    }
-
-    /// <summary>Update an output device configuration.</summary>
-    public Task SetOutputDeviceAsync(SetOutputDeviceParams p, CancellationToken ct = default)
-    {
-        return CallVoidAsync(
+    /// <summary>Changes an output of an output device.</summary>
+    /// <param name="deviceId">The id of the device.</param>
+    /// <param name="outputId">The id of the output.</param>
+    /// <param name="change">What to change.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetOutputAsync(
+        string deviceId,
+        string outputId,
+        OutputChange change,
+        CancellationToken ct = default
+    ) =>
+        DoAsync(
             "setOutputDevice",
-            p,
-            WaveLinkJsonContext.Default.SetOutputDeviceParams,
-            ct
-        );
-    }
-
-    /// <summary>Retrieve the list of channels and update the cached state; raises the change event when it differs.</summary>
-    public async Task<ChannelsResult> GetChannelsAsync(CancellationToken ct = default)
-    {
-        ChannelsResult result = await CallAsync(
-                "getChannels",
-                WaveLinkJsonContext.Default.ChannelsResult,
-                ct
-            )
-            .ConfigureAwait(false);
-        bool same = Same(
-            new ChannelsResult { Channels = _channels },
-            result,
-            WaveLinkJsonContext.Default.ChannelsResult
-        );
-        _channels = result.Channels ?? [];
-        if (!same)
-        {
-            ChannelsChanged?.Invoke(this, _channels);
-        }
-
-        return result;
-    }
-
-    /// <summary>Update a channel configuration.</summary>
-    public Task SetChannelAsync(SetChannelParams p, CancellationToken ct = default)
-    {
-        return CallVoidAsync("setChannel", p, WaveLinkJsonContext.Default.SetChannelParams, ct);
-    }
-
-    /// <summary>Add an app to a channel.</summary>
-    public Task AddToChannelAsync(AddToChannelParams p, CancellationToken ct = default)
-    {
-        return CallVoidAsync("addToChannel", p, WaveLinkJsonContext.Default.AddToChannelParams, ct);
-    }
-
-    /// <summary>Retrieve the list of mixes and update the cached state; raises the change event when it differs.</summary>
-    public async Task<MixesResult> GetMixesAsync(CancellationToken ct = default)
-    {
-        MixesResult result = await CallAsync(
-                "getMixes",
-                WaveLinkJsonContext.Default.MixesResult,
-                ct
-            )
-            .ConfigureAwait(false);
-        bool same = Same(
-            new MixesResult { Mixes = _mixes },
-            result,
-            WaveLinkJsonContext.Default.MixesResult
-        );
-        _mixes = result.Mixes ?? [];
-        if (!same)
-        {
-            MixesChanged?.Invoke(this, _mixes);
-        }
-
-        return result;
-    }
-
-    /// <summary>Update a mix configuration.</summary>
-    public Task SetMixAsync(SetMixParams p, CancellationToken ct = default)
-    {
-        return CallVoidAsync("setMix", p, WaveLinkJsonContext.Default.SetMixParams, ct);
-    }
-
-    /// <summary>Subscribe or unsubscribe to server notifications.</summary>
-    public Task<SetSubscriptionResult> SetSubscriptionAsync(
-        SetSubscriptionParams p,
-        CancellationToken ct = default
-    )
-    {
-        return CallAsync(
-            "setSubscription",
-            p,
-            WaveLinkJsonContext.Default.SetSubscriptionParams,
-            WaveLinkJsonContext.Default.SetSubscriptionResult,
-            ct
-        );
-    }
-
-    #endregion
-
-    #region Streams (IAsyncEnumerable)
-
-    /// <summary>Streams real-time updates for input devices.</summary>
-    public async IAsyncEnumerable<InputDevice> StreamInputDeviceChangesAsync(
-        [EnumeratorCancellation] CancellationToken ct = default
-    )
-    {
-        Channel<InputDevice> channel =
-            System.Threading.Channels.Channel.CreateUnbounded<InputDevice>();
-        void handler(object? _, InputDevice e)
-        {
-            _ = channel.Writer.TryWrite(e);
-        }
-
-        InputDeviceChanged += handler;
-        try
-        {
-            await foreach (
-                InputDevice? item in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false)
-            )
+            new()
             {
-                yield return item;
-            }
-        }
-        finally
-        {
-            InputDeviceChanged -= handler;
-        }
-    }
-
-    /// <summary>Streams real-time updates for level meters.</summary>
-    public async IAsyncEnumerable<LevelMeterChangedParams> StreamLevelMetersAsync(
-        [EnumeratorCancellation] CancellationToken ct = default
-    )
-    {
-        Channel<LevelMeterChangedParams> channel =
-            System.Threading.Channels.Channel.CreateUnbounded<LevelMeterChangedParams>();
-        void handler(object? _, LevelMeterChangedParams e)
-        {
-            _ = channel.Writer.TryWrite(e);
-        }
-
-        LevelMeterChanged += handler;
-        try
-        {
-            await foreach (
-                LevelMeterChangedParams? item in channel
-                    .Reader.ReadAllAsync(ct)
-                    .ConfigureAwait(false)
-            )
-            {
-                yield return item;
-            }
-        }
-        finally
-        {
-            LevelMeterChanged -= handler;
-        }
-    }
-
-    /// <summary>Streams real-time updates for focused app changes.</summary>
-    public async IAsyncEnumerable<FocusedAppChangedParams> StreamFocusedAppChangesAsync(
-        [EnumeratorCancellation] CancellationToken ct = default
-    )
-    {
-        Channel<FocusedAppChangedParams> channel =
-            System.Threading.Channels.Channel.CreateUnbounded<FocusedAppChangedParams>();
-        void handler(object? _, FocusedAppChangedParams e)
-        {
-            _ = channel.Writer.TryWrite(e);
-        }
-
-        FocusedAppChanged += handler;
-        try
-        {
-            await foreach (
-                FocusedAppChangedParams? item in channel
-                    .Reader.ReadAllAsync(ct)
-                    .ConfigureAwait(false)
-            )
-            {
-                yield return item;
-            }
-        }
-        finally
-        {
-            FocusedAppChanged -= handler;
-        }
-    }
-
-    #endregion
-
-    #region Convenience Helpers
-
-    /// <summary>Convenience: set the level for a specific output on a device.</summary>
-    public Task SetOutputLevelAsync(
-        string outputDeviceId,
-        string outputId,
-        double level0to1,
-        CancellationToken ct = default
-    )
-    {
-        return SetOutputDeviceAsync(
-            new SetOutputDeviceParams
-            {
-                OutputDevice = new OutputDeviceUpdate
+                ["outputDevice"] = new JsonObject
                 {
-                    Id = outputDeviceId,
-                    Outputs = [new() { Id = outputId, Level = Clamp01(level0to1) }],
+                    ["id"] = deviceId,
+                    ["outputs"] = new JsonArray(
+                        WithId(outputId, change, WaveLinkJsonContext.Default.OutputChange)
+                    ),
                 },
             },
             ct
         );
-    }
 
-    /// <summary>Convenience: set mute state for a specific output on a device.</summary>
-    public Task SetOutputMuteAsync(
-        string outputDeviceId,
-        string outputId,
-        bool isMuted,
-        CancellationToken ct = default
-    )
-    {
-        return SetOutputDeviceAsync(
-            new SetOutputDeviceParams
-            {
-                OutputDevice = new OutputDeviceUpdate
-                {
-                    Id = outputDeviceId,
-                    Outputs = [new() { Id = outputId, IsMuted = isMuted }],
-                },
-            },
-            ct
-        );
-    }
-
-    /// <summary>Convenience: set the main output.</summary>
+    /// <summary>Makes an output the main output.</summary>
+    /// <param name="deviceId">The id of the device.</param>
+    /// <param name="outputId">The id of the output.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
     public Task SetMainOutputAsync(
-        string outputDeviceId,
+        string deviceId,
         string outputId,
         CancellationToken ct = default
-    )
-    {
-        return SetOutputDeviceAsync(
-            new SetOutputDeviceParams
+    ) =>
+        DoAsync(
+            "setOutputDevice",
+            new()
             {
-                MainOutput = new MainOutput
+                ["mainOutput"] = new JsonObject
                 {
-                    OutputDeviceId = outputDeviceId,
-                    OutputId = outputId,
+                    ["outputDeviceId"] = deviceId,
+                    ["outputId"] = outputId,
                 },
             },
             ct
         );
-    }
 
-    /// <summary>Convenience: set mute state for a specific input on a device.</summary>
-    public Task SetInputMuteAsync(
-        string inputDeviceId,
-        string inputId,
-        bool isMuted,
+    /// <summary>Changes a channel, also one of a remote mixer.</summary>
+    /// <param name="channelId">Its id.</param>
+    /// <param name="change">What to change.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetChannelAsync(
+        string channelId,
+        ChannelChange change,
+        CancellationToken ct = default
+    ) =>
+        DoAsync(
+            "setChannel",
+            WithId(channelId, change, WaveLinkJsonContext.Default.ChannelChange),
+            ct
+        );
+
+    /// <summary>Changes a mix, also one of a remote mixer.</summary>
+    /// <param name="mixId">Its id.</param>
+    /// <param name="change">What to change.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetMixAsync(string mixId, MixChange change, CancellationToken ct = default) =>
+        DoAsync("setMix", WithId(mixId, change, WaveLinkJsonContext.Default.MixChange), ct);
+
+    /// <summary>Makes an app play on a channel.</summary>
+    /// <param name="appId">The app's id, as in <see cref="FocusedApp.Id"/> and <see cref="App.Id"/>.</param>
+    /// <param name="channelId">The id of a software channel.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task AddAppToChannelAsync(
+        string appId,
+        string channelId,
+        CancellationToken ct = default
+    ) => DoAsync("addToChannel", new() { ["appId"] = appId, ["channelId"] = channelId }, ct);
+
+    /// <summary>
+    /// Does what a click on a sound of the soundboard does: plays it, or while it plays what its settings say.
+    /// </summary>
+    /// <param name="soundId">Its id.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task TriggerSoundAsync(string soundId, CancellationToken ct = default) =>
+        DoAsync("triggerSound", new() { ["id"] = soundId }, ct);
+
+    /// <summary>Plays a random sound of the soundboard.</summary>
+    /// <param name="scope">Which sounds to pick from.</param>
+    /// <param name="categoryId">The id of the category for <see cref="RandomSoundScope.Category"/>.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>The id of the sound.</returns>
+    /// <exception cref="WaveLinkException">
+    /// There is no sound to pick, which Wave Link refuses with <see cref="WaveLinkError.InvalidState"/>.
+    /// </exception>
+    public Task<string> TriggerRandomSoundAsync(
+        RandomSoundScope scope = RandomSoundScope.All,
+        string? categoryId = null,
         CancellationToken ct = default
     )
     {
-        return SetInputDeviceAsync(
-            new SetInputDeviceParams
-            {
-                Id = inputDeviceId,
-                Inputs = [new() { Id = inputId, IsMuted = isMuted }],
-            },
-            ct
-        );
-    }
-
-    /// <summary>Convenience: set normalized gain for a specific input.</summary>
-    public Task SetInputGainNormalizedAsync(
-        string inputDeviceId,
-        string inputId,
-        double value0to1,
-        CancellationToken ct = default
-    )
-    {
-        return SetInputDeviceAsync(
-            new SetInputDeviceParams
-            {
-                Id = inputDeviceId,
-                Inputs =
-                [
-                    new()
-                    {
-                        Id = inputId,
-                        Gain = new GainValue { Value = Clamp01(value0to1) },
-                    },
-                ],
-            },
-            ct
-        );
-    }
-
-    /// <summary>Convenience: set normalized mic/PC mix for a specific input.</summary>
-    public Task SetMicPcMixNormalizedAsync(
-        string inputDeviceId,
-        string inputId,
-        double value0to1,
-        CancellationToken ct = default
-    )
-    {
-        return SetInputDeviceAsync(
-            new SetInputDeviceParams
-            {
-                Id = inputDeviceId,
-                Inputs =
-                [
-                    new()
-                    {
-                        Id = inputId,
-                        MicPcMix = new MicPcMixValue { Value = Clamp01(value0to1) },
-                    },
-                ],
-            },
-            ct
-        );
-    }
-
-    /// <summary>Clamp a value to the range [0,1].</summary>
-    /// <param name="value">Value to clamp.</param>
-    /// <returns>Clamped value between 0 and 1 inclusive.</returns>
-    public static double Clamp01(double value)
-    {
-        return value < 0 ? 0 : (value > 1 ? 1 : value);
-    }
-
-    #endregion
-
-    #region Internals (AOT Safe)
-
-    private async Task<int> DiscoverPortAsync(CancellationToken ct)
-    {
-        string? wsInfoPath = _options.WsInfoFilePathOverride ?? GetDefaultWsInfoFilePath();
-        if (!string.IsNullOrWhiteSpace(wsInfoPath))
+        JsonObject parameters = new()
         {
-            int? port = await TryReadPortFromWsInfoAsync(wsInfoPath, ct).ConfigureAwait(false);
-            if (port is int p and > 0)
-            {
-                return p;
-            }
+            ["scope"] = JsonSerializer.SerializeToNode(
+                scope,
+                WaveLinkJsonContext.Default.RandomSoundScope
+            ),
+        };
+        if (categoryId is not null)
+        {
+            parameters["categoryId"] = categoryId;
         }
 
-        for (int p = _options.MinPort; p <= _options.MaxPort; p++)
+        return Connected()
+            .Connection.SendAsync(
+                "triggerRandomSound",
+                parameters,
+                static result =>
+                    result["id"]?.GetValue<string>()
+                    ?? throw new JsonException("The id is missing."),
+                ct
+            );
+    }
+
+    /// <summary>Shows the window of Wave Link another way.</summary>
+    /// <param name="mode">
+    /// How. Wave Link 3.5 confirms <see cref="WindowMode.FullSized"/> without doing anything.
+    /// </param>
+    /// <param name="mixId">The id of the mix the small window shows, or null for the one it had.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetWindowModeAsync(
+        WindowMode mode,
+        string? mixId = null,
+        CancellationToken ct = default
+    )
+    {
+        JsonObject parameters = new()
         {
-            ct.ThrowIfCancellationRequested();
-            if (await CanConnectAsync(p, ct).ConfigureAwait(false))
+            ["windowMode"] = JsonSerializer.SerializeToNode(
+                mode,
+                WaveLinkJsonContext.Default.WindowMode
+            ),
+        };
+        if (mixId is not null)
+        {
+            parameters["settings"] = new JsonObject { ["mixId"] = mixId };
+        }
+
+        return DoAsync("setWindowMode", parameters, ct);
+    }
+
+    /// <summary>
+    /// Tells Wave Link which Stream Decks are connected, which it then offers to export a profile for. See
+    /// <see cref="ProfileRequested"/>.
+    /// </summary>
+    /// <param name="models">The Stream Decks.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>A task that ends when Wave Link has confirmed it.</returns>
+    public Task SetConnectedStreamDecksAsync(
+        IReadOnlyList<StreamDeckModel> models,
+        CancellationToken ct = default
+    ) =>
+        DoAsync(
+            "setPluginInfo",
+            new()
             {
-                return p;
+                ["connectedDevices"] = JsonSerializer.SerializeToNode(
+                    models,
+                    WaveLinkJsonContext.Default.IReadOnlyListStreamDeckModel
+                ),
+            },
+            ct
+        );
+
+    /// <summary>
+    /// Has <see cref="LevelsChanged"/> tell the volume of something. Wave Link shares this between all its clients and
+    /// goes on after a client has left, so stop following before disconnecting.
+    /// </summary>
+    /// <param name="source">What to follow.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>Stops following when it is disposed.</returns>
+    public Task<IAsyncDisposable> FollowLevelAsync(
+        LevelSource source,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return Connected().Subscriptions.FollowAsync(source, ct);
+    }
+
+    /// <summary>
+    /// Has <see cref="FocusedAppChanged"/> tell which app is in front, beginning with the one that is there now. Wave Link
+    /// shares this between all its clients and goes on after a client has left, so stop following before disconnecting.
+    /// </summary>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>Stops following when it is disposed.</returns>
+    public Task<IAsyncDisposable> FollowFocusedAppAsync(CancellationToken ct = default) =>
+        Connected().Subscriptions.FollowAsync(source: null, ct);
+
+    /// <summary>Sends a request this client has no method for, such as one of a newer Wave Link.</summary>
+    /// <typeparam name="TParameters">The type of the parameters, which becomes a JSON object.</typeparam>
+    /// <typeparam name="TResult">The type to read the result as.</typeparam>
+    /// <param name="method">The method's name.</param>
+    /// <param name="parameters">Its parameters.</param>
+    /// <param name="parametersType">How to write the parameters, from a source-generated JSON context.</param>
+    /// <param name="resultType">How to read the result, from a source-generated JSON context.</param>
+    /// <param name="ct">Cancels the wait for the answer.</param>
+    /// <returns>The result.</returns>
+    public Task<TResult> SendAsync<TParameters, TResult>(
+        string method,
+        TParameters parameters,
+        JsonTypeInfo<TParameters> parametersType,
+        JsonTypeInfo<TResult> resultType,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        ArgumentNullException.ThrowIfNull(parametersType);
+        ArgumentNullException.ThrowIfNull(resultType);
+        return Connected()
+            .Connection.SendAsync(
+                method,
+                JsonSerializer.SerializeToNode(parameters, parametersType)?.AsObject(),
+                result => Read(result, resultType),
+                ct
+            );
+    }
+
+    private static T Read<T>(JsonNode message, JsonTypeInfo<T> type) =>
+        message.Deserialize(type) ?? throw new JsonException("The message is null.");
+
+    private static JsonObject WithId<T>(string id, T change, JsonTypeInfo<T> type)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(change);
+        JsonObject parameters = JsonSerializer.SerializeToNode(change, type)?.AsObject() ?? [];
+        parameters.Insert(0, "id", id);
+        return parameters;
+    }
+
+    private static async Task ReadMixerAsync(
+        WaveLinkConnection connection,
+        MixerState state,
+        ApplicationInfo application,
+        CancellationToken ct
+    )
+    {
+        await ReadAsync("getInputDevices", state.SetInputDevices).ConfigureAwait(false);
+        await ReadAsync("getOutputDevices", state.SetOutputDevices).ConfigureAwait(false);
+        await ReadAsync("getMixes", state.SetMixes).ConfigureAwait(false);
+        await ReadAsync("getChannels", state.SetChannels).ConfigureAwait(false);
+        if (application.InterfaceRevision >= 3)
+        {
+            await ReadAsync("getSoundCategories", state.SetSoundCategories).ConfigureAwait(false);
+            await ReadAsync("getSounds", state.SetSounds).ConfigureAwait(false);
+            await ReadAsync("getRemoteMixers", state.SetRemoteMixers).ConfigureAwait(false);
+            await ReadAsync("getWindowMode", state.SetWindowMode).ConfigureAwait(false);
+        }
+
+        Task ReadAsync(string method, Action<JsonObject> set) =>
+            connection.SendAsync(
+                method,
+                parameters: null,
+                result =>
+                {
+                    set(result);
+                    return true;
+                },
+                ct
+            );
+    }
+
+    [LoggerMessage(
+        EventId = 1,
+        Level = LogLevel.Information,
+        Message = "Connected to Wave Link {Version}."
+    )]
+    private static partial void LogConnected(ILogger logger, string version);
+
+    [LoggerMessage(
+        EventId = 5,
+        Level = LogLevel.Error,
+        Message = "A handler of the notification {Method} failed."
+    )]
+    private static partial void LogHandlerFailed(
+        ILogger logger,
+        string method,
+        Exception exception
+    );
+
+    [LoggerMessage(
+        EventId = 7,
+        Level = LogLevel.Debug,
+        Message = "Wave Link reported {Method} for something that is not in the mixer."
+    )]
+    private static partial void LogUnknownThing(ILogger logger, string method);
+
+    private Session Connected()
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        return _session is { Connection.Completion.IsCompleted: false } session
+            ? session
+            : throw new WaveLinkException("Wave Link is not connected.");
+    }
+
+    private Task<bool> DoAsync(string method, JsonObject parameters, CancellationToken ct) =>
+        Connected().Connection.SendAsync(method, parameters, static _ => true, ct);
+
+    private async Task<Session> OpenAsync(CancellationToken ct)
+    {
+        IReadOnlyList<int> ports = await PortFinder.FindAsync(_options, ct).ConfigureAwait(false);
+        if (ports is [int only])
+        {
+            return await OpenAsync(only, ct).ConfigureAwait(false);
+        }
+
+        WaveLinkException? last = null;
+        foreach (int port in ports)
+        {
+            try
+            {
+                return await OpenAsync(port, ct).ConfigureAwait(false);
+            }
+            catch (WaveLinkException ex)
+            {
+                // The next port may be the one, and the last failure goes with the exception below.
+                last = ex;
             }
         }
 
         throw new WaveLinkException(
-            $"Unable to discover Wave Link WebSocket port (ws-info.json missing and scan {_options.MinPort}-{_options.MaxPort} failed)."
+            "Wave Link was not found on any port it may use. Is it running?",
+            last
         );
     }
 
-    private static string? GetDefaultWsInfoFilePath()
+    [SuppressMessage(
+        "Reliability",
+        "CA2000",
+        Justification = "The session keeps the connection, or it is disposed here."
+    )]
+    private async Task<Session> OpenAsync(int port, CancellationToken ct)
     {
-        try
-        {
-            string? appData = Environment.GetEnvironmentVariable("APPDATA");
-            if (string.IsNullOrWhiteSpace(appData))
-            {
-                return null;
-            }
-
-            if (appData.EndsWith("Roaming", StringComparison.OrdinalIgnoreCase))
-            {
-                string baseDir = appData[..^"Roaming".Length].TrimEnd('\\', '/');
-                return Path.Combine(
-                    baseDir,
-                    "Local",
-                    "Packages",
-                    "Elgato.WaveLink_g54w8ztgkx496",
-                    "LocalState",
-                    "ws-info.json"
-                );
-            }
-
-            string? localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-            if (!string.IsNullOrWhiteSpace(localAppData))
-            {
-                return Path.Combine(
-                    localAppData,
-                    "Packages",
-                    "Elgato.WaveLink_g54w8ztgkx496",
-                    "LocalState",
-                    "ws-info.json"
-                );
-            }
-        }
-        catch
-        { /* ignored */
-        }
-        return null;
-    }
-
-    private static async Task<int?> TryReadPortFromWsInfoAsync(string path, CancellationToken ct)
-    {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            using FileStream stream = File.OpenRead(path);
-            using JsonDocument doc = await JsonDocument
-                .ParseAsync(stream, cancellationToken: ct)
-                .ConfigureAwait(false);
-            if (
-                doc.RootElement.TryGetProperty("port", out JsonElement portEl)
-                && portEl.ValueKind == JsonValueKind.Number
-                && portEl.TryGetInt32(out int port)
+        MixerState state = new();
+        WaveLinkConnection connection = await WaveLinkConnection
+            .OpenAsync(
+                port,
+                _options,
+                _logger,
+                (method, parameters) => OnNotification(state, method, parameters),
+                ct
             )
-            {
-                return port;
-            }
-        }
-        catch
-        { /* ignored */
-        }
-        return null;
-    }
-
-    private async Task<bool> CanConnectAsync(int port, CancellationToken ct)
-    {
-        using ClientWebSocket ws = new();
-        ws.Options.SetRequestHeader("Origin", _options.OriginHeader);
-
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(
-            ct
-        );
-        timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(700));
-
+            .ConfigureAwait(false);
         try
         {
-            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), timeoutCts.Token)
-                .ConfigureAwait(false);
-            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "probe", CancellationToken.None)
-                .ConfigureAwait(false);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    // AOT-safe typed calls
-    private async Task<TResponse> CallAsync<TResponse>(
-        string method,
-        JsonTypeInfo<TResponse> responseTypeInfo,
-        CancellationToken ct
-    )
-    {
-        JsonElement? resultEl = await CallCoreAsync<object>(method, null, null, ct)
-            .ConfigureAwait(false);
-        return resultEl is null
-            ? throw new WaveLinkException($"RPC '{method}' returned null result.")
-            : resultEl.Value.Deserialize(responseTypeInfo)
-                ?? throw new WaveLinkException($"RPC '{method}' result could not be deserialized.");
-    }
-
-    private async Task<TResponse> CallAsync<TParams, TResponse>(
-        string method,
-        TParams p,
-        JsonTypeInfo<TParams> paramsTypeInfo,
-        JsonTypeInfo<TResponse> responseTypeInfo,
-        CancellationToken ct
-    )
-    {
-        JsonElement? resultEl = await CallCoreAsync(method, p, paramsTypeInfo, ct)
-            .ConfigureAwait(false);
-        return resultEl is null
-            ? throw new WaveLinkException($"RPC '{method}' returned null result.")
-            : resultEl.Value.Deserialize(responseTypeInfo)
-                ?? throw new WaveLinkException($"RPC '{method}' result could not be deserialized.");
-    }
-
-    private Task<JsonElement?> CallVoidAsync<TParams>(
-        string method,
-        TParams p,
-        JsonTypeInfo<TParams> paramsTypeInfo,
-        CancellationToken ct
-    )
-    {
-        return CallCoreAsync(method, p, paramsTypeInfo, ct);
-    }
-
-    private async Task<JsonElement?> CallCoreAsync<TParams>(
-        string method,
-        TParams? paramsObject,
-        JsonTypeInfo<TParams>? paramsTypeInfo,
-        CancellationToken ct
-    )
-    {
-        if (_ws.State != WebSocketState.Open)
-        {
-            throw new WaveLinkException("WebSocket is not connected.");
-        }
-
-        int id = Interlocked.Increment(ref _nextId);
-        TaskCompletionSource<JsonRpcResponse> tcs = new(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        if (!_pending.TryAdd(id, tcs))
-        {
-            throw new WaveLinkException("Failed to register pending RPC.");
-        }
-
-        try
-        {
-            // The receive loop fails the calls it finds when it ends; one added after that would wait for its timeout.
-            if (_closed)
-            {
-                throw ConnectionClosed();
-            }
-
-            JsonRpcRequest req = new()
-            {
-                Id = id,
-                Method = method,
-                Params =
-                    paramsObject is not null && paramsTypeInfo is not null
-                        ? JsonSerializer.SerializeToElement(paramsObject, paramsTypeInfo)
-                        : null,
-            };
-            await SendTextAsync(
-                    JsonSerializer.Serialize(req, WaveLinkJsonContext.Default.JsonRpcRequest),
+            ApplicationInfo application = await connection
+                .SendAsync(
+                    "getApplicationInfo",
+                    parameters: null,
+                    static result => Read(result, WaveLinkJsonContext.Default.ApplicationInfo),
                     ct
                 )
                 .ConfigureAwait(false);
-
-            using CancellationTokenSource timeoutCts =
-                CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_options.RequestTimeout);
-            await using CancellationTokenRegistration _ = timeoutCts.Token.Register(() =>
-                tcs.TrySetCanceled(timeoutCts.Token)
-            );
-            JsonRpcResponse resp = await tcs.Task.ConfigureAwait(false);
-
-            if (resp.Error is not null)
+            if (!application.AppId.Equals(WaveLinkAppId, StringComparison.Ordinal))
             {
-                object? data = resp.Error.Data;
-                throw new WaveLinkRpcException(resp.Error.Code, resp.Error.Message, data);
-            }
-
-            return resp.Result;
-        }
-        finally
-        {
-            _ = _pending.TryRemove(id, out _);
-        }
-    }
-
-    private static WaveLinkException ConnectionClosed() =>
-        new("The connection to Wave Link closed before it answered.");
-
-    private void FailPending()
-    {
-        _closed = true;
-        foreach (TaskCompletionSource<JsonRpcResponse> waiting in _pending.Values)
-        {
-            _ = waiting.TrySetException(ConnectionClosed());
-        }
-    }
-
-    // A read raises a change only when Wave Link's answer differs from what was known, so a handler may read again.
-    private static bool Same<T>(T known, T answer, JsonTypeInfo<T> type) =>
-        JsonSerializer
-            .SerializeToUtf8Bytes(known, type)
-            .AsSpan()
-            .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(answer, type));
-
-    private async Task SendTextAsync(string text, CancellationToken ct)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        await _ws.SendAsync(
-                bytes,
-                WebSocketMessageType.Text,
-                endOfMessage: true,
-                cancellationToken: ct
-            )
-            .ConfigureAwait(false);
-    }
-
-    private async Task ReceiveLoopAsync(CancellationToken ct)
-    {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        try
-        {
-            StringBuilder sb = new(64 * 1024);
-
-            while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
-            {
-                _ = sb.Clear();
-                WebSocketReceiveResult? result;
-
-                do
-                {
-                    result = await _ws.ReceiveAsync(buffer, ct).ConfigureAwait(false);
-                    if (result.MessageType == WebSocketMessageType.Close)
-                    {
-                        break;
-                    }
-
-                    _ = sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-                } while (!result.EndOfMessage);
-
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    break;
-                }
-
-                string message = sb.ToString();
-                HandleIncoming(message);
-            }
-        }
-        catch
-        {
-            // Treat as disconnect
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-            FailPending();
-            Disconnected?.Invoke(this, EventArgs.Empty);
-        }
-    }
-
-    private void HandleIncoming(string json)
-    {
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            JsonElement root = doc.RootElement;
-
-            if (
-                root.TryGetProperty("id", out JsonElement idEl)
-                && idEl.ValueKind == JsonValueKind.Number
-                && idEl.TryGetInt32(out int id)
-            )
-            {
-                JsonRpcResponse? resp = root.Deserialize(
-                    WaveLinkJsonContext.Default.JsonRpcResponse
+                throw new WaveLinkException(
+                    $"What listens on port {port.ToString(CultureInfo.InvariantCulture)} is '{application.AppId}' instead of Wave Link."
                 );
-                if (
-                    resp is not null
-                    && _pending.TryGetValue(id, out TaskCompletionSource<JsonRpcResponse>? tcs)
-                )
-                {
-                    _ = tcs.TrySetResult(resp);
-                }
-
-                return;
             }
 
-            if (
-                root.TryGetProperty("method", out JsonElement methodEl)
-                && methodEl.ValueKind == JsonValueKind.String
-            )
-            {
-                string method = methodEl.GetString() ?? string.Empty;
-                JsonElement? p = root.TryGetProperty("params", out JsonElement paramsEl)
-                    ? paramsEl.Clone()
-                    : null;
-                DispatchNotification(method, p);
-            }
+            await ReadMixerAsync(connection, state, application, ct).ConfigureAwait(false);
+            return new(connection, application, state, new(connection, _logger));
         }
         catch
         {
-            // Ignore malformed messages
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
-    private void DispatchNotification(string method, JsonElement? p)
+    private async Task CloseAsync()
+    {
+        if (_session is { } session)
+        {
+            await session.Connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task ReportEndAsync(WaveLinkConnection connection)
+    {
+        await connection.Completion.ConfigureAwait(false);
+        Raise(nameof(Disconnected), () => Disconnected?.Invoke(this, EventArgs.Empty));
+    }
+
+    private void OnNotification(MixerState state, string method, JsonObject message)
+    {
+        switch (method)
+        {
+            case "inputDevicesChanged":
+                state.SetInputDevices(message);
+                Raise(method, () =>
+                    InputDevicesChanged?.Invoke(this, new(state.Mixer.InputDevices))
+                );
+                break;
+            case "inputDeviceChanged":
+                Raise(method, InputDeviceChanged, state.ChangeInputDevice(message));
+                break;
+            case "outputDevicesChanged":
+                state.SetOutputDevices(message);
+                Raise(method, () =>
+                    OutputDevicesChanged?.Invoke(this, new(state.Mixer.OutputDevices))
+                );
+                break;
+            case "outputDeviceChanged":
+                Raise(method, OutputDeviceChanged, state.ChangeOutputDevice(message));
+                break;
+            case "channelsChanged":
+                state.SetChannels(message);
+                Raise(method, () => ChannelsChanged?.Invoke(this, new(state.Mixer.Channels)));
+                break;
+            case "channelChanged":
+                Raise(method, ChannelChanged, state.ChangeChannel(message));
+                break;
+            case "mixesChanged":
+                state.SetMixes(message);
+                Raise(method, () => MixesChanged?.Invoke(this, new(state.Mixer.Mixes)));
+                break;
+            case "mixChanged":
+                Raise(method, MixChanged, state.ChangeMix(message));
+                break;
+            default:
+                OnFurtherNotification(state, method, message);
+                break;
+        }
+    }
+
+    private void OnFurtherNotification(MixerState state, string method, JsonObject message)
+    {
+        switch (method)
+        {
+            case "soundsChanged":
+                state.SetSounds(message);
+                Raise(method, () => SoundsChanged?.Invoke(this, new(state.Mixer.Sounds)));
+                break;
+            case "soundChanged":
+                Raise(method, SoundChanged, state.ChangeSound(message));
+                break;
+            case "soundCategoriesChanged":
+                state.SetSoundCategories(message);
+                Raise(method, () =>
+                    SoundCategoriesChanged?.Invoke(this, new(state.Mixer.SoundCategories))
+                );
+                break;
+            case "remoteMixersChanged":
+                state.SetRemoteMixers(message);
+                Raise(method, () =>
+                    RemoteMixersChanged?.Invoke(this, new(state.Mixer.RemoteMixers))
+                );
+                break;
+            case "windowModeChanged":
+                state.SetWindowMode(message);
+                Raise(method, () => WindowModeChanged?.Invoke(this, new(state.Mixer.WindowMode)));
+                break;
+            case "levelMeterChanged":
+                LevelMeters levels = Read(message, WaveLinkJsonContext.Default.LevelMeters);
+                Raise(method, LevelsChanged, levels);
+                break;
+            case "focusedAppChanged":
+                FocusedApp app = Read(message, WaveLinkJsonContext.Default.FocusedApp);
+                Raise(method, FocusedAppChanged, app);
+                break;
+            case "createProfileRequested":
+                ProfileRequest request = Read(message, WaveLinkJsonContext.Default.ProfileRequest);
+                Raise(method, ProfileRequested, request);
+                break;
+            default:
+                var parameters = JsonElement.Parse(message.ToJsonString());
+                Raise(method, UnknownNotificationReceived, new(method, parameters));
+                break;
+        }
+    }
+
+    private void Raise<T>(string method, EventHandler<ValueEventArgs<T>>? handlers, T? changed)
+        where T : class
+    {
+        if (changed is null)
+        {
+            LogUnknownThing(_logger, method);
+        }
+        else
+        {
+            Raise(method, () => handlers?.Invoke(this, new(changed)));
+        }
+    }
+
+    [SuppressMessage(
+        "Design",
+        "CA1031",
+        Justification = "The application's handlers can throw anything, which must not end the connection."
+    )]
+    private void Raise(string method, Action raise)
     {
         try
         {
-            switch (method)
-            {
-                case "inputDevicesChanged":
-                {
-                    InputDevicesResult? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.InputDevicesResult
-                    );
-                    if (parsed?.InputDevices is not null)
-                    {
-                        _inputDevices = parsed.InputDevices;
-                        InputDevicesChanged?.Invoke(this, _inputDevices);
-                    }
-                    break;
-                }
-                case "inputDeviceChanged":
-                {
-                    if (
-                        p is null
-                        || !p.Value.TryGetProperty("id", out JsonElement idEl)
-                        || idEl.ValueKind != JsonValueKind.String
-                    )
-                    {
-                        break;
-                    }
-
-                    string devId = idEl.GetString()!;
-                    InputDevice? update = p.Value.Deserialize(
-                        WaveLinkJsonContext.Default.InputDevice
-                    );
-                    if (update is null)
-                    {
-                        break;
-                    }
-
-                    int idx = _inputDevices.FindIndex(d => d.Id == devId);
-                    if (idx >= 0)
-                    {
-                        InputDevice existing = _inputDevices[idx];
-                        List<Input> inputs = [.. existing.Inputs];
-                        foreach (Input inUpd in update.Inputs)
-                        {
-                            int iidx = inputs.FindIndex(x => x.Id == inUpd.Id);
-                            if (iidx >= 0)
-                            {
-                                Input old = inputs[iidx];
-                                inputs[iidx] = old with
-                                {
-                                    Name = inUpd.Name ?? old.Name,
-                                    IsMuted = inUpd.IsMuted ?? old.IsMuted,
-                                    IsGainLockOn = inUpd.IsGainLockOn ?? old.IsGainLockOn,
-                                    Gain = inUpd.Gain ?? old.Gain,
-                                    MicPcMix = inUpd.MicPcMix ?? old.MicPcMix,
-                                    Effects = inUpd.Effects ?? old.Effects,
-                                    DspEffects = inUpd.DspEffects ?? old.DspEffects,
-                                    ExtensionData = inUpd.ExtensionData ?? old.ExtensionData,
-                                };
-                            }
-                            else
-                            {
-                                inputs.Add(inUpd);
-                            }
-                        }
-                        InputDevice merged = existing with { Inputs = inputs };
-                        _inputDevices[idx] = merged;
-                        InputDeviceChanged?.Invoke(this, merged);
-                    }
-                    else
-                    {
-                        _inputDevices.Add(update);
-                        InputDeviceChanged?.Invoke(this, update);
-                    }
-                    break;
-                }
-                case "outputDevicesChanged":
-                {
-                    OutputDevicesResult? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.OutputDevicesResult
-                    );
-                    if (parsed is not null)
-                    {
-                        MainOutput = parsed.MainOutput;
-                        _outputDevices = parsed.OutputDevices ?? [];
-                        OutputDevicesChanged?.Invoke(this, (parsed.MainOutput, _outputDevices));
-                    }
-                    break;
-                }
-                case "outputDeviceChanged":
-                {
-                    if (p is null)
-                    {
-                        break;
-                    }
-
-                    OutputDevice? update = p.Value.Deserialize(
-                        WaveLinkJsonContext.Default.OutputDevice
-                    );
-                    if (update is null)
-                    {
-                        break;
-                    }
-
-                    int idx = _outputDevices.FindIndex(d => d.Id == update.Id);
-                    if (idx >= 0)
-                    {
-                        OutputDevice existing = _outputDevices[idx];
-                        List<Output> outputs = [.. existing.Outputs];
-                        foreach (Output oUpd in update.Outputs)
-                        {
-                            int oidx = outputs.FindIndex(x => x.Id == oUpd.Id);
-                            if (oidx >= 0)
-                            {
-                                Output old = outputs[oidx];
-                                outputs[oidx] = old with
-                                {
-                                    Name = oUpd.Name ?? old.Name,
-                                    IsMuted = oUpd.IsMuted ?? old.IsMuted,
-                                    Level = oUpd.Level ?? old.Level,
-                                    ExtensionData = oUpd.ExtensionData ?? old.ExtensionData,
-                                };
-                            }
-                            else
-                            {
-                                outputs.Add(oUpd);
-                            }
-                        }
-                        OutputDevice merged = existing with { Outputs = outputs };
-                        _outputDevices[idx] = merged;
-                        OutputDeviceChanged?.Invoke(this, merged);
-                    }
-                    else
-                    {
-                        _outputDevices.Add(update);
-                        OutputDeviceChanged?.Invoke(this, update);
-                    }
-                    break;
-                }
-                case "channelsChanged":
-                {
-                    ChannelsResult? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.ChannelsResult
-                    );
-                    if (parsed?.Channels is not null)
-                    {
-                        _channels = parsed.Channels;
-                        ChannelsChanged?.Invoke(this, _channels);
-                    }
-                    break;
-                }
-                case "channelChanged":
-                {
-                    if (p is null)
-                    {
-                        break;
-                    }
-
-                    Channel? update = p.Value.Deserialize(WaveLinkJsonContext.Default.Channel);
-                    if (update is null)
-                    {
-                        break;
-                    }
-
-                    int idx = _channels.FindIndex(c => c.Id == update.Id);
-                    if (idx >= 0)
-                    {
-                        Channel existing = _channels[idx];
-                        Channel merged = existing with
-                        {
-                            Name = update.Name ?? existing.Name,
-                            Type = update.Type ?? existing.Type,
-                            IsMuted = update.IsMuted ?? existing.IsMuted,
-                            Level = update.Level ?? existing.Level,
-                            Image = update.Image ?? existing.Image,
-                            Apps = update.Apps ?? existing.Apps,
-                            Mixes = update.Mixes ?? existing.Mixes,
-                            Effects = update.Effects ?? existing.Effects,
-                            ExtensionData = update.ExtensionData ?? existing.ExtensionData,
-                        };
-                        _channels[idx] = merged;
-                        ChannelChanged?.Invoke(this, merged);
-                    }
-                    else
-                    {
-                        _channels.Add(update);
-                        ChannelChanged?.Invoke(this, update);
-                    }
-                    break;
-                }
-                case "mixesChanged":
-                {
-                    MixesResult? parsed = p?.Deserialize(WaveLinkJsonContext.Default.MixesResult);
-                    if (parsed?.Mixes is not null)
-                    {
-                        _mixes = parsed.Mixes;
-                        MixesChanged?.Invoke(this, _mixes);
-                    }
-                    break;
-                }
-                case "mixChanged":
-                {
-                    if (p is null)
-                    {
-                        break;
-                    }
-
-                    Mix? update = p.Value.Deserialize(WaveLinkJsonContext.Default.Mix);
-                    if (update is null)
-                    {
-                        break;
-                    }
-
-                    int idx = _mixes.FindIndex(m => m.Id == update.Id);
-                    if (idx >= 0)
-                    {
-                        Mix existing = _mixes[idx];
-                        Mix merged = existing with
-                        {
-                            Name = update.Name ?? existing.Name,
-                            IsMuted = update.IsMuted ?? existing.IsMuted,
-                            Level = update.Level ?? existing.Level,
-                            Image = update.Image ?? existing.Image,
-                            ExtensionData = update.ExtensionData ?? existing.ExtensionData,
-                        };
-                        _mixes[idx] = merged;
-                        MixChanged?.Invoke(this, merged);
-                    }
-                    else
-                    {
-                        _mixes.Add(update);
-                        MixChanged?.Invoke(this, update);
-                    }
-                    break;
-                }
-                case "levelMeterChanged":
-                {
-                    LevelMeterChangedParams? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.LevelMeterChangedParams
-                    );
-                    if (parsed is not null)
-                    {
-                        LevelMeters = parsed;
-                        LevelMeterChanged?.Invoke(this, parsed);
-                    }
-                    break;
-                }
-                case "createProfileRequested":
-                {
-                    CreateProfileRequestedParams? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.CreateProfileRequestedParams
-                    );
-                    if (parsed is not null)
-                    {
-                        CreateProfileRequested?.Invoke(this, parsed);
-                    }
-
-                    break;
-                }
-                case "focusedAppChanged":
-                {
-                    FocusedAppChangedParams? parsed = p?.Deserialize(
-                        WaveLinkJsonContext.Default.FocusedAppChangedParams
-                    );
-                    if (parsed is not null)
-                    {
-                        FocusedApp = parsed;
-                        FocusedAppChanged?.Invoke(this, parsed);
-                    }
-                    break;
-                }
-            }
+            raise();
         }
-        catch
+        catch (Exception ex)
         {
-            // ignore notification errors safely
+            LogHandlerFailed(_logger, method, ex);
         }
     }
-    #endregion
+
+    private sealed record Session(
+        WaveLinkConnection Connection,
+        ApplicationInfo Application,
+        MixerState State,
+        Subscriptions Subscriptions
+    );
 }

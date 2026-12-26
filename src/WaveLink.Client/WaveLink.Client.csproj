@@ -1,46 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Reproducibility is delegated to DotNet.ReproducibleBuilds rather than restated here.
-	       It sets DebugType to embedded (so the portable PDB with its Source Link map travels
-	       inside the assembly and no symbol package is needed), turns on
-	       ContinuousIntegrationBuild for every CI provider it recognises, and publishes the
-	       repository URL, branch and commit into the nuspec. Source Link itself ships in the
-	       SDK. Deterministic is already the SDK default. -->
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
-    <LangVersion>15.0</LangVersion>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
     <IsPackable>true</IsPackable>
-
-    <!-- Library AOT & Trimming Settings -->
     <IsAotCompatible>true</IsAotCompatible>
-    <IsTrimmable>true</IsTrimmable>
-
-    <!-- Code Quality -->
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-
-    <!-- NuGet Package Metadata -->
-    <Description>A local WebSocket JSON-RPC client for Elgato Wave Link 3.x, optimized for Native AOT and modern .NET.</Description>
-    <Authors>Agash</Authors>
     <PackageId>WaveLink.Client</PackageId>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageTags>Elgato;WaveLink;Wave;Link;StreamDeck;Audio;Mixer;WebSocket;JSON-RPC;NativeAOT;AOT;Microphone;DSP</PackageTags>
-    <RepositoryUrl>https://github.com/Agash/WaveLink.Client</RepositoryUrl>
-    <RepositoryType>git</RepositoryType>
-    <PackageProjectUrl>https://github.com/Agash/WaveLink.Client</PackageProjectUrl>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-
-    <MinVerTagPrefix>v</MinVerTagPrefix>
+    <Title>WaveLink.Client</Title>
+    <Description>Client for Elgato Wave Link 3: devices, channels, mixes, effects, soundboard, level meters and remote mixers, all typed and kept up to date. Native AOT compatible.</Description>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="MinVer" PrivateAssets="all" />
-    <!-- Source Link plus a deterministic, source-indexed build: the package page advertises it,
-		     and a consumer can step into this code from their own debugger. -->
     <PackageReference Include="DotNet.ReproducibleBuilds" PrivateAssets="all" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="MinVer" PrivateAssets="all" />
   </ItemGroup>
 </Project>

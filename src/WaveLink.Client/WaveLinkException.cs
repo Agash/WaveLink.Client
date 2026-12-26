@@ -1,31 +1,25 @@
 namespace WaveLink.Client;
 
-/// <summary>Base exception type for WaveLink client errors.</summary>
-public class WaveLinkException : Exception
+/// <summary>Wave Link refused a request, did not answer it, or could not be reached.</summary>
+public sealed class WaveLinkException : Exception
 {
-    /// <summary>Initializes a new instance of the <see cref="WaveLinkException"/> class with a message.</summary>
-    /// <param name="message">The error message.</param>
+    /// <summary>Initializes a new instance of the <see cref="WaveLinkException"/> class.</summary>
+    public WaveLinkException() { }
+
+    /// <summary>Initializes a new instance of the <see cref="WaveLinkException"/> class.</summary>
+    /// <param name="message">What went wrong.</param>
     public WaveLinkException(string message)
         : base(message) { }
 
-    /// <summary>Initializes a new instance of the <see cref="WaveLinkException"/> class with a message and inner exception.</summary>
-    /// <param name="message">The error message.</param>
-    /// <param name="inner">The inner exception.</param>
-    public WaveLinkException(string message, Exception inner)
-        : base(message, inner) { }
-}
+    /// <summary>Initializes a new instance of the <see cref="WaveLinkException"/> class.</summary>
+    /// <param name="message">What went wrong.</param>
+    /// <param name="innerException">The cause.</param>
+    public WaveLinkException(string message, Exception? innerException)
+        : base(message, innerException) { }
 
-/// <summary>Exception representing a JSON-RPC error returned by the server.</summary>
-/// <remarks>Initializes a new instance of the <see cref="WaveLinkRpcException"/> class.</remarks>
-/// <param name="code">The JSON-RPC error code.</param>
-/// <param name="message">The error message.</param>
-/// <param name="data">Optional error data payload from the server.</param>
-public sealed class WaveLinkRpcException(int code, string message, object? data = null)
-    : WaveLinkException(message)
-{
-    /// <summary>Gets the JSON-RPC error code.</summary>
-    public int Code { get; } = code;
+    /// <summary>Gets why Wave Link refused, or <see cref="WaveLinkError.None"/> when it did not answer.</summary>
+    public WaveLinkError Error { get; init; }
 
-    /// <summary>Gets the JSON-RPC error data payload, or null if not present.</summary>
-    public new object? Data { get; } = data;
+    /// <summary>Gets the method Wave Link refused or answered in an unknown form, or null when no answer came.</summary>
+    public string? Method { get; init; }
 }

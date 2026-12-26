@@ -1,28 +1,25 @@
 namespace WaveLink.Client;
 
-/// <summary>
-/// Options to control WaveLinkClient behavior such as discovery, ports, and timeouts.
-/// </summary>
-public sealed record WaveLinkClientOptions
+/// <summary>Where Wave Link listens, and how long to wait for it.</summary>
+public sealed class WaveLinkClientOptions
 {
-    /// <summary>Override port discovery by forcing a specific port.</summary>
-    public int? PortOverride { get; init; }
+    /// <summary>
+    /// Gets or sets the port. Null finds it: Wave Link takes another one at each start and writes it to a file.
+    /// </summary>
+    public int? Port { get; set; }
 
-    /// <summary>Override the ws-info.json absolute file path.</summary>
-    public string? WsInfoFilePathOverride { get; init; }
+    /// <summary>Gets or sets the file Wave Link writes its port to. Null takes the one of the installed app.</summary>
+    public string? PortFile { get; set; }
 
-    /// <summary>Fallback scan range minimum port when ws-info.json is not available.</summary>
-    public int MinPort { get; init; } = 1884;
+    /// <summary>
+    /// Gets or sets the origin to connect with. Unless its settings say otherwise, Wave Link accepts only that of the
+    /// Stream Deck.
+    /// </summary>
+    public string Origin { get; set; } = "streamdeck://";
 
-    /// <summary>Fallback scan range maximum port when ws-info.json is not available.</summary>
-    public int MaxPort { get; init; } = 1893;
+    /// <summary>Gets or sets how long connecting and each request may take.</summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>WebSocket connection timeout.</summary>
-    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(3);
-
-    /// <summary>Default per-RPC call timeout.</summary>
-    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(5);
-
-    /// <summary>Origin header used by the official Stream Deck plugin to authenticate.</summary>
-    public string OriginHeader { get; init; } = "streamdeck://";
+    /// <summary>Gets or sets the clock the timeouts run on.</summary>
+    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 }

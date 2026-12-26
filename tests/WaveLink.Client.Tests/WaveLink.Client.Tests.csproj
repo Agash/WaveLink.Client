@@ -3,24 +3,18 @@
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
     <!-- The frameworks run at the same time, so each writes its coverage report to its own directory. -->
     <TestingPlatformCommandLineArguments>--results-directory $(MSBuildProjectDirectory)/TestResults/$(TargetFramework)</TestingPlatformCommandLineArguments>
-    <LangVersion>15.0</LangVersion>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-    <IsPackable>false</IsPackable>
-    <OutputType>Exe</OutputType>
-    <EnableMSTestRunner>true</EnableMSTestRunner>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <!-- CS1591: public test classes carry no XML docs.
-		     CA1707 (no underscores in identifiers) is a public-API rule; test names are deliberately
-		     Method_Scenario_Expectation, which is what makes a failure readable in the run output. -->
-    <NoWarn>$(NoWarn);CA1707;CS1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\WaveLink.Client\WaveLink.Client.csproj" />
-    <PackageReference Include="MSTest.TestFramework" />
-    <PackageReference Include="MSTest.TestAdapter" />
-    <PackageReference Include="Microsoft.Testing.Platform.MSBuild" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
+    <PackageReference Include="MSTest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/WaveLink.Client/WaveLink.Client.csproj" />
   </ItemGroup>
 </Project>
