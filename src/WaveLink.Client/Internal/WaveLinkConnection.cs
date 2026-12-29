@@ -244,6 +244,8 @@ internal sealed partial class WaveLinkConnection : IAsyncDisposable
 
     private async Task ReceiveAsync()
     {
+        // One buffer for all messages. A stream per message (WebSocketStream) would be no faster: the kind of a message
+        // is read before its content, so all of it has to be in memory.
         ArrayBufferWriter<byte> message = new();
         try
         {

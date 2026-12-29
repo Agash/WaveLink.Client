@@ -325,7 +325,11 @@ public sealed class MixerTests(TestContext testContext)
         client.MixChanged += (_, e) => changed.TrySetResult(e.Value);
         WebSocket socket = await app.SocketAsync(Ct);
 
+        int notifications = 0;
+        client.UnknownNotificationReceived += (_, _) => notifications++;
+
         await FakeWaveLink.SendAsync(socket, "no json", Ct);
+        await FakeWaveLink.NotifyAsync(socket, "somethingNew", """{"value":1,"value":2}""", Ct);
         await FakeWaveLink.SendAsync(socket, "[1]", Ct);
         await FakeWaveLink.SendAsync(socket, """{"method":1}""", Ct);
         await FakeWaveLink.NotifyAsync(socket, "channelsChanged", "{}", Ct);
@@ -334,6 +338,7 @@ public sealed class MixerTests(TestContext testContext)
         WaveLinkMixer mixer = await client.RefreshAsync(Ct);
 
         Assert.IsTrue(client.IsConnected);
+        Assert.AreEqual(0, notifications, "A message with a key twice was passed on.");
         Assert.IsFalse(changed.Task.IsCompleted, "A handler that fails ends the others.");
         Assert.HasCount(2, mixer.Mixes);
         Assert.HasCount(1, mixer.Channels);
