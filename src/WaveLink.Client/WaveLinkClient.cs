@@ -191,7 +191,11 @@ public sealed partial class WaveLinkClient(
             {
                 ["id"] = deviceId,
                 ["inputs"] = new JsonArray(
-                    WithId(inputId, change, WaveLinkJsonContext.Default.InputChange)
+                    WithId(
+                        inputId,
+                        InputUpdate.From(change),
+                        WaveLinkJsonContext.Default.InputUpdate
+                    )
                 ),
             },
             ct

@@ -8,6 +8,7 @@ namespace WaveLink.Client.Internal;
     JsonSerializerDefaults.Web,
     AllowDuplicateProperties = false,
     Converters = [
+        typeof(GainStepConverter),
         typeof(LenientEnumConverter<AudioDeviceType>),
         typeof(LenientEnumConverter<ChannelType>),
         typeof(LenientEnumConverter<GainUnit>),
@@ -27,7 +28,7 @@ namespace WaveLink.Client.Internal;
 [JsonSerializable(typeof(Channel))]
 [JsonSerializable(typeof(ChannelChange))]
 [JsonSerializable(typeof(FocusedApp))]
-[JsonSerializable(typeof(InputChange))]
+[JsonSerializable(typeof(InputUpdate))]
 [JsonSerializable(typeof(InputDevice))]
 [JsonSerializable(typeof(LevelMeters))]
 [JsonSerializable(typeof(MainOutput))]
